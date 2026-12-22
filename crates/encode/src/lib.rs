@@ -6,6 +6,7 @@
 //! Intel is implemented through the VPL runtime that ships with the driver.
 //! NVENC, AMF or D3D12 only need another [`Encoder`] and an arm in [`open`].
 
+mod packager;
 mod vpl;
 mod vpl_sys;
 

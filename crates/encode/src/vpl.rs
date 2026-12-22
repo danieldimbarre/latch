@@ -16,7 +16,6 @@
 use std::{collections::VecDeque, ffi::c_void, ptr};
 
 use latch_core::media::{TICKS_PER_SECOND, VideoCodec, VideoFormat};
-use latch_mux::bitstream;
 use windows::{
     Win32::{
         Foundation::ERROR_SUCCESS,
@@ -32,16 +31,16 @@ use windows::{
     core::{HSTRING, Interface, w},
 };
 
-use crate::{Encoded, Encoder, Error, Settings, Sink, vpl_sys::*};
+use crate::{
+    Encoder, Error, Settings, Sink,
+    packager::{GOP_SECONDS, Packager},
+    vpl_sys::*,
+};
 
 /// Frames in flight. One frame lets a busy GPU stall the capture loop for up to
 /// 25 ms. Two are as smooth as four, with and without a game that uses the whole
 /// GPU, and take 67 MB less memory.
 const ASYNC_DEPTH: u16 = 2;
-const GOP_SECONDS: u32 = 2;
-/// How many places a frame can move between decoding and showing. The middle of
-/// three B-frames is decoded first and the others refer to it.
-const REORDER: i64 = 2;
 /// VPL counts time in 90 kHz units.
 const TICKS_PER_STAMP: i64 = TICKS_PER_SECOND / 90_000;
 
@@ -62,20 +61,9 @@ pub struct VplEncoder {
     #[expect(clippy::vec_box)]
     idle: Vec<Box<Task>>,
     last: Option<usize>,
-    /// Decode times of the packets to come, unused for AV1. The runtime derives
-    /// them from the frame rate, which is wrong when frames are skipped.
-    decode_times: VecDeque<i64>,
-    /// Nominal duration of a frame in session ticks.
-    frame_ticks: i64,
     /// Asks for a key frame. Boxed for the same reason as `frames`.
     key: Box<EncodeCtrl>,
-    /// Time of the last key frame that was asked for.
-    key_at: Option<i64>,
-    codec: VideoCodec,
-    ten_bit: bool,
-    size: (u32, u32),
-    format: Option<VideoFormat>,
-    scratch: Vec<u8>,
+    packager: Packager,
     summary: String,
 }
 
@@ -202,15 +190,8 @@ impl VplEncoder {
                 running: VecDeque::new(),
                 idle: Vec::new(),
                 last: None,
-                decode_times: VecDeque::new(),
-                frame_ticks: TICKS_PER_SECOND / settings.fps as i64,
                 key: Box::new(EncodeCtrl { FrameType: FRAMETYPE_KEY, ..Default::default() }),
-                key_at: None,
-                codec: settings.codec,
-                ten_bit: settings.ten_bit,
-                size: (settings.width, settings.height),
-                format: None,
-                scratch: Vec::new(),
+                packager: Packager::new(settings),
                 summary: String::new(),
             };
             this.init(device, settings)?;
@@ -410,33 +391,7 @@ impl VplEncoder {
         }
         let key = task.stream.FrameType & FRAMETYPE_IDR != 0;
         let pts = task.stream.TimeStamp as i64 * TICKS_PER_STAMP;
-        let dts = match self.codec {
-            // AV1 hides reordering inside temporal units.
-            VideoCodec::Av1 => pts,
-            _ => self.decode_times.pop_front().unwrap_or(pts),
-        };
-        let unit = &task.data[range];
-        if key && self.format.is_none() {
-            let headers = match self.codec {
-                VideoCodec::Av1 => bitstream::av1_sequence_header(unit).unwrap_or(&[]).to_vec(),
-                codec => bitstream::parameter_sets(codec, unit),
-            };
-            self.format = Some(VideoFormat {
-                codec: self.codec,
-                width: self.size.0,
-                height: self.size.1,
-                ten_bit: self.ten_bit,
-                headers,
-            });
-        }
-        let data = match self.codec {
-            VideoCodec::Av1 => bitstream::av1_sample(unit),
-            codec => {
-                bitstream::annex_b_sample(codec, unit, &mut self.scratch);
-                &self.scratch
-            }
-        };
-        sink(Encoded { key, dts, composition_offset: (pts - dts) as i32, data });
+        self.packager.deliver(&task.data[range], key, pts, sink);
         self.idle.push(task);
         Ok(())
     }
@@ -447,6 +402,7 @@ impl VplEncoder {
         &mut self,
         frame: Option<usize>,
         pts: i64,
+        key: bool,
         sink: Sink<'_>,
     ) -> Result<bool, Error> {
         let surface = match frame {
@@ -466,16 +422,7 @@ impl VplEncoder {
                 ptr::from_mut(surface)
             }
         };
-        // The runtime counts frames, but a still desktop has only a few per
-        // second. Clips can only start at a key frame, so time decides.
-        let interval = GOP_SECONDS as i64 * TICKS_PER_SECOND;
-        let due = frame.is_some() && self.key_at.is_none_or(|at| pts - at >= interval);
-        let control: *mut EncodeCtrl = if due {
-            self.key_at = Some(pts);
-            &mut *self.key
-        } else {
-            ptr::null_mut()
-        };
+        let control: *mut EncodeCtrl = if key { &mut *self.key } else { ptr::null_mut() };
         loop {
             if self.idle.is_empty() || self.running.len() >= ASYNC_DEPTH as usize {
                 self.collect(sink)?;
@@ -538,23 +485,16 @@ impl Encoder for VplEncoder {
     }
 
     fn encode(&mut self, surface: usize, pts: i64, sink: Sink<'_>) -> Result<(), Error> {
-        if self.codec != VideoCodec::Av1 {
-            // A packet is decoded when the frame `REORDER` places before it is
-            // shown, so that every picture is ready in time.
-            if self.last.is_none() {
-                self.decode_times.extend((1..=REORDER).rev().map(|n| pts - n * self.frame_ticks));
-            }
-            self.decode_times.push_back(pts);
-        }
+        let key = self.packager.submit(pts);
         self.last = Some(surface);
         // SAFETY: `submit` keeps everything alive that the runtime refers to.
-        unsafe { self.submit(Some(surface), pts, sink).map(|_| ()) }
+        unsafe { self.submit(Some(surface), pts, key, sink).map(|_| ()) }
     }
 
     fn flush(&mut self, sink: Sink<'_>) -> Result<(), Error> {
         // SAFETY: as in `encode`.
         unsafe {
-            while self.submit(None, 0, sink)? {}
+            while self.submit(None, 0, false, sink)? {}
             while !self.running.is_empty() {
                 self.collect(sink)?;
             }
@@ -563,7 +503,7 @@ impl Encoder for VplEncoder {
     }
 
     fn format(&self) -> Option<&VideoFormat> {
-        self.format.as_ref()
+        self.packager.format()
     }
 
     fn describe(&self) -> String {
