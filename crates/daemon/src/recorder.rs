@@ -1,0 +1,550 @@
+//! Runs capture, encoder, audio and buffer, and saves clips from them.
+
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
+        mpsc,
+    },
+    thread::JoinHandle,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use latch_audio::{Engine, counter};
+use latch_capture::{Duplication, Grab, Target};
+use latch_core::{
+    config::{BufferMode, Config},
+    media::{AudioFormat, Epoch, Packet, TICKS_PER_SECOND, VideoFormat},
+    ring::{BlockStore, Limits, Ring, SpillJob},
+};
+use latch_encode::{Encoded, Encoder, Settings};
+use windows::{
+    Win32::{
+        Foundation::{CloseHandle, HANDLE},
+        System::{
+            SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX},
+            Threading::*,
+        },
+    },
+    core::w,
+};
+
+use crate::{clip, log, store::DiskStore};
+
+const MB: u64 = 1 << 20;
+/// A static picture is still encoded this often, so that a clip never ends
+/// long before the moment it was saved.
+const HEARTBEAT: i64 = TICKS_PER_SECOND / 2;
+
+/// State shared by the threads of one recording.
+struct Shared {
+    ring: Mutex<Ring>,
+    jobs: mpsc::Sender<SpillJob>,
+    store: Option<Arc<DiskStore>>,
+    epoch: Epoch,
+    video: Mutex<Video>,
+    audio: Mutex<Vec<AudioFormat>>,
+    /// Number of saves that wait for the present to leave the encoder.
+    waiting: AtomicU32,
+}
+
+#[derive(Default)]
+struct Video {
+    format: Option<VideoFormat>,
+    encoder: String,
+    error: Option<String>,
+}
+
+impl Shared {
+    fn push(&self, packet: Packet<'_>) {
+        let jobs = {
+            let mut ring = self.ring.lock().unwrap();
+            ring.push(packet);
+            ring.take_jobs()
+        };
+        self.queue(jobs);
+    }
+
+    fn queue(&self, jobs: Vec<SpillJob>) {
+        for job in jobs {
+            let _ = self.jobs.send(job);
+        }
+    }
+
+    fn fail(&self, error: Option<String>) {
+        let mut video = self.video.lock().unwrap();
+        if video.error != error {
+            if let Some(error) = &error {
+                log!("recording: {error}");
+            }
+            video.error = error;
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Status {
+    pub error: Option<String>,
+    pub encoder: String,
+    pub seconds: u32,
+    pub ram_mb: u32,
+    pub disk_mb: u32,
+    pub written_mb: u32,
+    pub bitrate_kbps: u32,
+    pub levels: Vec<f32>,
+}
+
+pub struct Recorder {
+    shared: Arc<Shared>,
+    config: Config,
+    stop: Arc<AtomicBool>,
+    video: Option<JoinHandle<()>>,
+    audio: Option<Engine>,
+    io: Option<JoinHandle<()>>,
+}
+
+/// What to save and where.
+pub struct ClipRequest {
+    /// The whole buffer if missing.
+    pub seconds: Option<u32>,
+    pub folder: PathBuf,
+    /// Game or program the clip is named after.
+    pub name: String,
+}
+
+impl Recorder {
+    pub fn new(config: &Config, buffer_folder: &std::path::Path) -> Self {
+        let store = match config.buffer.mode {
+            BufferMode::Ram => None,
+            _ => match DiskStore::create(buffer_folder) {
+                Ok(store) => Some(Arc::new(store)),
+                Err(e) => {
+                    log!("no disk buffer in {}: {e}", buffer_folder.display());
+                    None
+                }
+            },
+        };
+        let mut limits = config.limits();
+        if store.is_none() && config.buffer.mode != BufferMode::Ram {
+            // The user wanted to spare memory, so do not put gigabytes there.
+            limits.max_bytes = limits.max_bytes.min(config.buffer.ram_mb as u64 * MB);
+        }
+        let ring = Ring::new(limits, ram_budget(config, 0), store.is_some());
+        let (jobs, queue) = mpsc::channel();
+        let shared = Arc::new(Shared {
+            ring: Mutex::new(ring),
+            jobs,
+            store,
+            epoch: Epoch(counter()),
+            video: Default::default(),
+            audio: Default::default(),
+            waiting: AtomicU32::new(0),
+        });
+        let io = shared.store.clone().map(|store| {
+            let owner = Arc::downgrade(&shared);
+            spawn("buffer", move || write_blocks(&store, &queue, &owner))
+        });
+        Self {
+            shared,
+            config: config.clone(),
+            stop: Default::default(),
+            video: None,
+            audio: None,
+            io,
+        }
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.video.is_some()
+    }
+
+    /// Starts or continues recording. The buffer starts over, because a clip
+    /// must not jump over the time that was not recorded.
+    pub fn start(&mut self) {
+        if self.is_running() {
+            return;
+        }
+        self.shared.ring.lock().unwrap().clear();
+        self.stop = Default::default();
+        let sink = {
+            let shared = self.shared.clone();
+            Box::new(move |track: usize, dts: i64, data: &[u8]| {
+                let track = track as u8 + 1;
+                shared.push(Packet { track, key: true, dts, composition_offset: 0, data });
+            })
+        };
+        let audio = &self.config.audio;
+        match Engine::start(&audio.tracks, audio.bitrate_kbps, self.shared.epoch, sink) {
+            Ok(engine) => {
+                *self.shared.audio.lock().unwrap() = engine.formats().to_vec();
+                self.audio = Some(engine);
+            }
+            Err(e) => log!("recording without sound: {e}"),
+        }
+        let (shared, config, stop) = (self.shared.clone(), self.config.clone(), self.stop.clone());
+        self.video = Some(spawn("video", move || VideoThread::run(&shared, &config, &stop)));
+    }
+
+    /// Stops recording and frees the GPU. What was recorded can still be saved.
+    pub fn stop(&mut self) {
+        self.stop.store(true, Relaxed);
+        if let Some(thread) = self.video.take() {
+            let _ = thread.join();
+        }
+        self.audio = None;
+        self.shared.fail(None);
+    }
+
+    pub fn status(&self) -> Status {
+        let usage = self.shared.ring.lock().unwrap().usage();
+        let video = self.shared.video.lock().unwrap();
+        let seconds = usage.ticks as f64 / TICKS_PER_SECOND as f64;
+        Status {
+            error: video.error.clone(),
+            encoder: video.encoder.clone(),
+            seconds: seconds as u32,
+            ram_mb: (usage.ram_bytes / MB) as u32,
+            disk_mb: (usage.disk_bytes / MB) as u32,
+            written_mb: (usage.spilled_bytes / MB) as u32,
+            bitrate_kbps: if seconds > 1.0 {
+                (usage.bytes as f64 / 125.0 / seconds) as u32
+            } else {
+                0
+            },
+            levels: self.audio.as_ref().map(Engine::levels).unwrap_or_default(),
+        }
+    }
+
+    /// Saves in the background and calls `done` with the path or an error.
+    pub fn save(
+        &self,
+        request: ClipRequest,
+        done: impl FnOnce(Result<PathBuf, String>) + Send + 'static,
+    ) {
+        // The clip ends at the moment of the key press, not when the encoder
+        // or this thread gets around to it.
+        let now = self.shared.epoch.ticks(counter());
+        let end = self.is_running().then_some(now);
+        let shared = self.shared.clone();
+        let frame_ticks = TICKS_PER_SECOND / self.config.capture.fps as i64;
+        spawn("save", move || done(save(&shared, &request, end, frame_ticks)));
+    }
+}
+
+impl Drop for Recorder {
+    fn drop(&mut self) {
+        self.stop();
+        // The writer ends once the last sender is gone. A running save holds
+        // on to `shared` until it is done, so do not wait for it here.
+        self.io.take();
+    }
+}
+
+fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> JoinHandle<()> {
+    std::thread::Builder::new()
+        .name(name.into())
+        .stack_size(512 << 10)
+        .spawn(f)
+        .expect("Windows refused to start a thread")
+}
+
+fn save(
+    shared: &Shared,
+    request: &ClipRequest,
+    end: Option<i64>,
+    frame_ticks: i64,
+) -> Result<PathBuf, String> {
+    let started = Instant::now();
+    if let Some(end) = end {
+        shared.waiting.fetch_add(1, Relaxed);
+        while shared.ring.lock().unwrap().last_video_dts() < end
+            && started.elapsed() < Duration::from_millis(700)
+        {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        shared.waiting.fetch_sub(1, Relaxed);
+    }
+    let snapshot = {
+        let ring = shared.ring.lock().unwrap();
+        let end = end.unwrap_or(i64::MAX).min(ring.last_video_dts());
+        ring.snapshot(end, request.seconds.unwrap_or(ring.limits().seconds))
+    }
+    .ok_or("ainda não há nada gravado")?;
+    let video = shared.video.lock().unwrap().format.clone().ok_or("o encoder não iniciou")?;
+    let audio = shared.audio.lock().unwrap().clone();
+    let movie = latch_mux::Movie {
+        video: &video,
+        audio: &audio,
+        frame_ticks,
+        created: SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()),
+        title: &request.name,
+    };
+    let header = latch_mux::header(&movie, &snapshot).ok_or("cabeçalho de vídeo inválido")?;
+
+    std::fs::create_dir_all(&request.folder)
+        .map_err(|e| format!("{}: {e}", request.folder.display()))?;
+    let needed = header.len() as u64 + snapshot.len();
+    if crate::store::free_space(&request.folder).is_some_and(|free| free < needed + 64 * MB) {
+        return Err(format!("faltam {} MB livres no disco dos clipes", needed / MB + 64));
+    }
+    let path = clip::new_path(&request.folder, &request.name);
+    let store = shared.store.as_deref().map(|s| s as &dyn BlockStore);
+    clip::write(&path, &header, &snapshot, store).map_err(|e| e.to_string())?;
+    log!("saved {} ({} MB) in {:.1?}", path.display(), needed / MB, started.elapsed());
+    Ok(path)
+}
+
+/// Moves blocks to disk until the recording is gone.
+fn write_blocks(
+    store: &DiskStore,
+    queue: &mpsc::Receiver<SpillJob>,
+    owner: &std::sync::Weak<Shared>,
+) {
+    let mut failed = false;
+    while let Ok(job) = queue.recv() {
+        let result = job.run(store);
+        // An expired block must not be kept alive by a waiting thread.
+        drop(job);
+        if let Err(e) = result
+            && !failed
+            && let Some(shared) = owner.upgrade()
+        {
+            failed = true;
+            // Blocks that cannot be written stay in memory. Freezing the size
+            // keeps them from piling up; the window gets shorter instead.
+            let mut ring = shared.ring.lock().unwrap();
+            let bytes = ring.usage().bytes.max(64 * MB);
+            let limits = ring.limits();
+            ring.set_limits(Limits { max_bytes: limits.max_bytes.min(bytes), ..limits });
+            drop(ring);
+            shared.fail(Some(format!("o disco do buffer falhou: {e}")));
+        }
+    }
+}
+
+/// Memory the buffer may use, given what it uses now.
+fn ram_budget(config: &Config, used: u64) -> u64 {
+    match config.buffer.mode {
+        BufferMode::Ram => u64::MAX,
+        BufferMode::Disk => 0,
+        BufferMode::Hybrid => {
+            let mut memory = MEMORYSTATUSEX {
+                dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: the structure has its size set.
+            if unsafe { GlobalMemoryStatusEx(&mut memory) }.is_err() {
+                return 0;
+            }
+            let keep = config.buffer.keep_free_mb as u64 * MB;
+            (memory.ullAvailPhys + used).saturating_sub(keep).min(config.buffer.ram_mb as u64 * MB)
+        }
+    }
+}
+
+/// Wakes up once per frame. Frames that were missed are skipped, so a hiccup
+/// never makes later frames late.
+struct Ticker {
+    timer: HANDLE,
+    epoch: Epoch,
+    fps: i64,
+    next: i64,
+}
+
+impl Ticker {
+    fn new(epoch: Epoch, fps: u32) -> Self {
+        // SAFETY: closed on drop. A null handle makes `wait` fall back to sleep.
+        let timer = unsafe {
+            CreateWaitableTimerExW(
+                None,
+                None,
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS.0,
+            )
+            .unwrap_or_default()
+        };
+        Self { timer, epoch, fps: fps as i64, next: 0 }
+    }
+
+    fn ticks(&self, frame: i64) -> i64 {
+        frame * TICKS_PER_SECOND / self.fps
+    }
+
+    /// Waits for the next frame and returns its time in session ticks.
+    fn wait(&mut self) -> i64 {
+        let now = self.epoch.ticks(counter());
+        let current = now * self.fps / TICKS_PER_SECOND;
+        self.next = (self.next + 1).max(current);
+        let due = self.ticks(self.next);
+        if due > now {
+            // Relative times are negative and in units of 100 ns.
+            let relative = -(due - now) * 125 / 9;
+            // SAFETY: the timer is valid or the call fails.
+            unsafe {
+                if SetWaitableTimer(self.timer, &relative, 0, None, None, false).is_ok() {
+                    WaitForSingleObject(self.timer, 1000);
+                } else {
+                    std::thread::sleep(Duration::from_nanos(-relative as u64 * 100));
+                }
+            }
+        }
+        due
+    }
+}
+
+impl Drop for Ticker {
+    fn drop(&mut self) {
+        if !self.timer.is_invalid() {
+            // SAFETY: closed exactly once.
+            let _ = unsafe { CloseHandle(self.timer) };
+        }
+    }
+}
+
+struct VideoThread<'a> {
+    shared: &'a Shared,
+    config: &'a Config,
+    stop: &'a AtomicBool,
+    ticker: Ticker,
+    /// Fixed for the whole recording. A game that changes the resolution is
+    /// scaled, because one clip can only have one size.
+    size: Option<(u32, u32)>,
+}
+
+impl<'a> VideoThread<'a> {
+    fn run(shared: &'a Shared, config: &'a Config, stop: &'a AtomicBool) {
+        let mut task = 0;
+        // SAFETY: reverted on the same thread. Without this class a game that
+        // uses every core delays frames.
+        let class = unsafe { AvSetMmThreadCharacteristicsW(w!("Capture"), &mut task) };
+        let ticker = Ticker::new(shared.epoch, config.capture.fps);
+        let mut this = Self { shared, config, stop, ticker, size: None };
+        while !stop.load(Relaxed) {
+            if let Err(e) = this.record() {
+                shared.fail(Some(e));
+                this.pause(Duration::from_secs(2));
+            }
+        }
+        if let Ok(class) = class {
+            let _ = unsafe { AvRevertMmThreadCharacteristics(class) };
+        }
+    }
+
+    fn pause(&self, time: Duration) {
+        let end = Instant::now() + time;
+        while Instant::now() < end && !self.stop.load(Relaxed) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Records with one GPU device until the recording stops or the device is
+    /// lost.
+    fn record(&mut self) -> Result<(), String> {
+        let mut target =
+            Target::open(&self.config.capture.monitor).map_err(|e| format!("captura: {e}"))?;
+        // Encoders want even sizes.
+        let native = (target.monitor.width & !1, target.monitor.height & !1);
+        let size = *self.size.get_or_insert(native);
+        let video = &self.config.video;
+        let settings = Settings {
+            codec: video.codec.into(),
+            width: size.0,
+            height: size.1,
+            fps: self.config.capture.fps,
+            ten_bit: video.ten_bit,
+            quantiser: video.quality.quantiser(video.codec),
+        };
+        let mut encoder = latch_encode::open(target.monitor.vendor, &target.device, &settings)
+            .map_err(|e| format!("encoder: {e}"))?;
+        log!("{} on {}", encoder.describe(), target.monitor.gpu);
+        self.shared.video.lock().unwrap().encoder = encoder.describe();
+
+        let mut capture = None;
+        let mut retry = Instant::now();
+        let (mut last, mut sent) = (None, i64::MIN);
+        let mut seconds = 0;
+        while !self.stop.load(Relaxed) {
+            let now = self.ticker.wait();
+            if now / TICKS_PER_SECOND != seconds {
+                seconds = now / TICKS_PER_SECOND;
+                self.balance();
+            }
+            if capture.is_none() && Instant::now() >= retry {
+                let cursor = self.config.capture.cursor;
+                match target
+                    .refresh()
+                    .and_then(|()| Duplication::new(&target, size, encoder.surfaces(), cursor))
+                {
+                    Ok(new) => {
+                        capture = Some(new);
+                        self.shared.fail(None);
+                    }
+                    Err(latch_capture::Error::DeviceLost) => return Err("a GPU reiniciou".into()),
+                    // A mode change, a UAC prompt or the lock screen. The last
+                    // picture is repeated until the desktop is back.
+                    Err(_) => retry = Instant::now() + Duration::from_millis(200),
+                }
+            }
+            let mut new = false;
+            // Without a free surface the GPU is far behind. Skipping the frame
+            // is the only thing that helps it.
+            if let (Some(source), Some(surface)) = (&mut capture, encoder.free_surface()) {
+                match source.grab(surface) {
+                    Ok(Grab::New) => (last, new) = (Some(surface), true),
+                    Ok(Grab::Unchanged) => {}
+                    Err(latch_capture::Error::DeviceLost) => return Err("a GPU reiniciou".into()),
+                    Err(_) => capture = None,
+                }
+            }
+            let Some(surface) = last else { continue };
+            let idle = self.config.capture.skip_static
+                && !new
+                && now - sent < HEARTBEAT
+                && self.shared.waiting.load(Relaxed) == 0;
+            if idle {
+                continue;
+            }
+            sent = now;
+            self.encode(&mut *encoder, Some((surface, now)))?;
+        }
+        self.encode(&mut *encoder, None)
+    }
+
+    /// Encodes a frame, or finishes the stream.
+    fn encode(&self, encoder: &mut dyn Encoder, frame: Option<(usize, i64)>) -> Result<(), String> {
+        let mut sink = |e: Encoded<'_>| {
+            self.shared.push(Packet {
+                track: 0,
+                key: e.key,
+                dts: e.dts,
+                composition_offset: e.composition_offset,
+                data: e.data,
+            });
+        };
+        match frame {
+            Some((surface, at)) => encoder.encode(surface, at, &mut sink),
+            None => encoder.flush(&mut sink),
+        }
+        .map_err(|e| format!("encoder: {e}"))?;
+        let mut video = self.shared.video.lock().unwrap();
+        if video.format.is_none() {
+            video.format = encoder.format().cloned();
+        }
+        Ok(())
+    }
+
+    /// Adapts the memory budget to what games leave over.
+    fn balance(&self) {
+        if self.config.buffer.mode != BufferMode::Hybrid || self.shared.store.is_none() {
+            return;
+        }
+        let jobs = {
+            let mut ring = self.shared.ring.lock().unwrap();
+            let used = ring.usage().ram_bytes;
+            ring.set_ram_budget(ram_budget(self.config, used));
+            ring.take_jobs()
+        };
+        self.shared.queue(jobs);
+    }
+}

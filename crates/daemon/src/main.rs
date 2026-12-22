@@ -1,0 +1,114 @@
+//! The part of Latch that is always running.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod app;
+mod autostart;
+mod clip;
+mod foreground;
+mod log;
+mod recorder;
+mod server;
+mod sound;
+mod store;
+mod tray;
+
+use std::{path::PathBuf, process::ExitCode, sync::mpsc};
+
+use latch_core::ipc::Request;
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+    PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+    PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling, SetProcessInformation,
+};
+
+/// Options for scripts and shortcuts. Without one the daemon starts, or the
+/// settings open if it is running already.
+#[derive(Default)]
+struct Options {
+    /// `--config <file>`
+    config: Option<PathBuf>,
+    /// `--save [seconds]` or `--quit`, sent to the running daemon.
+    request: Option<Request>,
+}
+
+fn options() -> Options {
+    let mut options = Options::default();
+    let mut args = std::env::args_os().skip(1).peekable();
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--config") => options.config = args.next().map(PathBuf::from),
+            Some("--quit") => options.request = Some(Request::Quit),
+            Some("--save") => {
+                let seconds = args.peek().and_then(|a| a.to_str()?.parse().ok());
+                options.request = Some(Request::Save { seconds });
+            }
+            _ => {}
+        }
+    }
+    options
+}
+
+/// Windows slows down processes without a visible window. That would turn a
+/// 16 ms timer into anything.
+fn stay_awake() {
+    let state = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+            | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+        StateMask: 0,
+    };
+    // SAFETY: the structure matches the information class.
+    let _ = unsafe {
+        SetProcessInformation(
+            GetCurrentProcess(),
+            ProcessPowerThrottling,
+            (&raw const state).cast(),
+            size_of_val(&state) as u32,
+        )
+    };
+}
+
+fn main() -> ExitCode {
+    let options = options();
+    if let Some(request) = options.request {
+        return match server::ask(&request) {
+            Some(_) => ExitCode::SUCCESS,
+            None => ExitCode::FAILURE,
+        };
+    }
+    let Ok(server) = server::Server::new() else {
+        server::ask(&Request::OpenSettings);
+        return ExitCode::SUCCESS;
+    };
+    let config = options.config.unwrap_or_else(|| {
+        let folder = std::env::var_os("APPDATA").map_or_else(std::env::temp_dir, PathBuf::from);
+        folder.join("Latch").join("config.toml")
+    });
+    if let Some(folder) = config.parent() {
+        let _ = std::fs::create_dir_all(folder);
+        log::open(&folder.join("latch.log"));
+    }
+    log!("Latch {} started", env!("CARGO_PKG_VERSION"));
+    std::panic::set_hook(Box::new(|info| log!("{info}")));
+    stay_awake();
+
+    let window = match app::create_window() {
+        Ok(window) => window,
+        Err(e) => {
+            log!("no window: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let waker = app::Waker::new(window);
+    let (send, calls) = mpsc::channel();
+    let _ =
+        std::thread::Builder::new().name("pipe".into()).stack_size(256 << 10).spawn(move || {
+            server.run(move |call| {
+                let _ = send.send(call);
+                waker.wake();
+            });
+        });
+    app::App::new(window, config, calls).run();
+    log!("Latch stopped");
+    ExitCode::SUCCESS
+}
