@@ -52,6 +52,41 @@ A conclusão guiou o resto: otimizar o código em Rust não muda nada. Só ajuda
 
 O flag `SINGLETHREADED` do Direct3D também não serve: o oneVPL recusa um dispositivo sem a proteção multithread (erro -16).
 
+## Caminho do Windows (Media Foundation)
+
+Medido em 1440p60 com quadros sintéticos que pesam como os de um jogo, na Arc B580. O codificador é o mesmo chip do oneVPL, só muda o caminho até ele.
+
+| Codec | Velocidade direta | Velocidade pelo Windows | Tamanho por quadro, direto | Tamanho por quadro, pelo Windows |
+|---|---|---|---|---|
+| AV1 | 357 fps | 380 fps | 33 KB | 72 KB |
+| HEVC | 375 fps | 380 fps | 36 KB | 61 KB |
+| H.264 | 340 fps | 204 fps | 42 KB | 54 KB |
+
+- **O caminho direto vem primeiro.** Com o mesmo quantizador, o do Windows gera arquivos de 1,3 a 2,2 vezes maiores. A qualidade dos dois não foi comparada.
+- **AV1 sem B-frames neste caminho.** Com três, a velocidade cai para 34 fps nesta placa, e a gravação não acompanha 60 fps. Mudar o preset de velocidade não ajudou. Pelo oneVPL os B-frames não custam nada.
+- **A escala do quantizador muda com o driver.** O AV1 vai de 0 a 255, mas o codificador que a Intel registra no Windows usa de 1 a 63. O Latch pergunta a faixa e converte.
+
+## NVIDIA (NVENC)
+
+Nada aqui foi medido, porque a máquina de desenvolvimento não tem uma placa NVIDIA. As escolhas seguem a documentação da NVIDIA:
+
+- Quantizador constante, preset P4 e ajuste para alta qualidade.
+- Três B-frames com o do meio como referência, se a placa aceitar.
+- Sem duas passadas, look-ahead, AQ ou predição ponderada. Esses recursos usam os núcleos CUDA, que são do jogo.
+- O quantizador dos B-frames é um chute (6/5 do normal em AV1, +2 nos outros) e precisa de um teste de qualidade.
+
+## Prova de 20 minutos
+
+Uma gravação de 20 minutos em modo misto com só 64 MB de memória para o buffer, com um sinal sonoro e visual sincronizado:
+
+| | |
+|---|---|
+| CPU | 5,2 a 5,6 % de um núcleo do começo ao fim |
+| Memória | Sem crescimento |
+| Clipe de 1.264 MB | Salvo em 1,8 s |
+| Duração do vídeo | 1.201,15 s |
+| Diferença entre som e imagem | 34,0 ms no começo, 33,7 ms no fim |
+
 ## Impacto no jogo
 
 Um jogo sintético que ocupa a GPU inteira, com o Latch gravando em 1440p60:
@@ -64,6 +99,7 @@ Um jogo sintético que ocupa a GPU inteira, com o Latch gravando em 1440p60:
 
 ## Limites conhecidos
 
+- O teste do PC repete a perda do jogo com cerca de 1 ponto percentual de variação. Por isso a janela só mostra valores inteiros.
 - O bitrate não tem teto. A qualidade é fixa e o tamanho varia com a cena. O limite do buffer em megabytes evita surpresas, encurtando o replay.
 - Pular quadros gera um arquivo de taxa variável. Alguns editores não lidam bem com isso, e a opção pode ser desligada.
 - A exclusão de um aplicativo na faixa do desktop cobre o processo e os filhos diretos, não os netos.

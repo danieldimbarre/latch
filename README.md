@@ -10,6 +10,7 @@ Escrito em Rust, sem FFmpeg e sem OBS por baixo. Ele fala direto com o Windows e
 
 - Grava o monitor pela Desktop Duplication, com escala, cor e cursor resolvidos no motor de vídeo da placa. A parte 3D da GPU fica toda para o jogo.
 - Codifica em AV1, HEVC ou H.264 (8 ou 10 bits) no codificador dedicado da placa.
+- Testa o seu PC com um botão e sugere o melhor codec, a taxa de quadros e onde guardar o replay.
 - Guarda o buffer **na memória**, **no disco** ou em modo **misto**, que usa a RAM que sobra e a devolve quando um jogo precisa.
 - Grava faixas de áudio separadas: microfone, um aplicativo só (como o Discord) e o resto do desktop **sem** esse aplicativo.
 - Salva um clipe em uma fração de segundo, porque o buffer já está no formato final. O vídeo não é reprocessado.
@@ -30,9 +31,21 @@ O código do próprio Latch responde por cerca de 1 % desse tempo de CPU. A maio
 ## Requisitos
 
 - Windows 11, ou Windows 10 versão 2004 ou mais nova
-- Uma placa Intel com oneVPL. AV1 exige Arc ou uma GPU integrada equivalente. Só a Arc B580 foi testada
+- Uma placa de vídeo com codificador de vídeo
 
-NVIDIA e AMD ainda não têm codificador. A interface para eles já existe em [`crates/encode`](crates/encode/src/lib.rs).
+| Placa | Caminho | Situação |
+|---|---|---|
+| Intel | oneVPL, do driver | Testado em uma Arc B580 |
+| NVIDIA | NVENC, do driver (522.25 ou mais novo) | Escrito e testado contra um driver simulado. **Ainda não rodou em uma placa real** |
+| AMD, Qualcomm e outras | Media Foundation, do Windows | Testado na Arc B580, com o codificador que a Intel registra no Windows |
+
+O caminho do Windows também assume quando o do fabricante falha. AV1 existe a partir da Arc, da GeForce RTX 40 e da Radeon RX 7000. Nas outras placas, use HEVC ou H.264. Em **Geral > Testar este PC** o Latch mede tudo e escolhe.
+
+Se você tem uma NVIDIA ou uma AMD, rode `latch-bench` em um terminal e abra uma issue com o resultado.
+
+## Instalar
+
+Baixe o `.msi` em [Releases](https://github.com/danieldimbarre/latch/releases) e abra. Ele instala só para o seu usuário e não pede administrador. O instalador ainda não é assinado, então o SmartScreen pode avisar.
 
 ## Compilar
 
@@ -42,7 +55,7 @@ NVIDIA e AMD ainda não têm codificador. A interface para eles já existe em [`
 cargo build --release
 ```
 
-Os dois programas ficam em `target\release`: `latch.exe` e `latch-settings.exe`. Deixe-os na mesma pasta.
+Os três programas ficam em `target\release`: `latch.exe`, `latch-settings.exe` e `latch-bench.exe`. Deixe-os na mesma pasta.
 
 ## Usar
 
@@ -70,6 +83,7 @@ A configuração fica em `%APPDATA%\Latch\config.toml` e o log ao lado dela. Sem
 | `mux` | Cabeçalho MP4 escrito em volta dos blocos do buffer |
 | `daemon` | O `latch.exe`: bandeja, atalhos, gravação e clipes |
 | `settings` | O `latch-settings.exe` |
+| `bench` | O `latch-bench.exe`, que testa o PC e sugere a configuração |
 
 Veja [docs/arquitetura.md](docs/arquitetura.md) para o caminho de um quadro, da tela até o arquivo.
 

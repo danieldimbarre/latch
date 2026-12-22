@@ -1,6 +1,10 @@
 # Arquitetura
 
-O Latch são dois programas. O `latch.exe` grava e fica na bandeja. O `latch-settings.exe` só existe enquanto a janela está aberta e conversa com o primeiro por um pipe local, acessível só ao usuário. Assim o gravador nunca carrega código de interface.
+O Latch são três programas:
+
+- **`latch.exe`** grava e fica na bandeja.
+- **`latch-settings.exe`** só existe enquanto a janela está aberta. Conversa com o primeiro por um pipe local, acessível só ao usuário. Assim o gravador nunca carrega código de interface.
+- **`latch-bench.exe`** só existe enquanto o teste do PC roda. A janela o abre e lê o resultado pela saída padrão. Um driver que trave durante o teste não derruba a gravação.
 
 ## O caminho de um quadro
 
@@ -36,8 +40,34 @@ O Windows filtra o processo escolhido e os filhos diretos dele. Nos testes, um p
 
 A faixa "Tudo" é a mistura das outras. Uma faixa em silêncio não passa pelo codificador.
 
-## Outra placa de vídeo
+## Placas de vídeo
 
-Um codificador novo implementa o trait `Encoder` de `crates/encode/src/lib.rs`: entrega texturas, recebe quadros e devolve pacotes. A função `open` escolhe a implementação pelo fabricante da GPU. O resto do programa não muda.
+Cada caminho até um codificador implementa o trait `Encoder` de `crates/encode/src/lib.rs`: entrega texturas, recebe quadros e devolve pacotes. Todos recebem a textura direto da GPU, sem cópia para a memória principal.
 
-O codificador da Intel pede ao driver o melhor conjunto de ferramentas e desce uma escada de opções mais simples se ele recusar. Uma placa mais antiga usa o que tiver.
+| Caminho | Arquivo | Placas |
+|---|---|---|
+| oneVPL | `vpl.rs` | Intel |
+| NVENC | `nvenc.rs` | NVIDIA |
+| Media Foundation | `mf.rs` | Qualquer uma cujo driver registre um codificador no Windows |
+
+A função `backends` diz quais caminhos tentar em cada fabricante, do melhor para o pior, e `open` usa o primeiro que abrir. O fabricante vem primeiro porque segue as opções à risca. O do Windows fica como reserva, e a opção "Acesso à placa" permite escolhê-lo.
+
+Ninguém garante quais opções um driver aceita, então cada caminho pergunta antes e desce uma escada de opções mais simples. Uma placa antiga usa o que tiver.
+
+Quadros-chave, tempos de decodificação e cabeçalhos são iguais para todos e ficam em `packager.rs`. Um caminho novo precisa de um `Encoder` e de um lugar em `backends`.
+
+## O teste do PC
+
+O `latch-bench` passa cada codec por cada caminho em três situações, com quadros em movimento e granulado que pesam como os de um jogo:
+
+1. O mais rápido possível, para saber a folga.
+2. No ritmo da gravação, para contar o tempo de CPU por quadro.
+3. Ao lado de um jogo sintético que ocupa a GPU inteira, com e sem a gravação em trechos alternados. É daqui que sai a perda de desempenho.
+
+Vence o melhor codec que tenha o dobro da velocidade necessária, não atrase ao lado do jogo e não pese mais que o codec mais leve, fora a margem de erro. Se nenhum servir, a taxa de quadros desce um degrau. O teste também mede o disco e a memória e escolhe onde guardar o replay. Duração, qualidade, monitor, som e atalhos são gosto seu e não mudam.
+
+## A janela
+
+As páginas ficam em `pages.rs`, com o áudio e o teste em arquivos próprios. Os controles são desenhados em `widgets.rs`, as cores e fontes ficam em `theme.rs` e o movimento em `motion.rs`.
+
+O que não interrompe a gravação vale na hora, como atalhos, volumes e nomes de faixas. O resto espera o botão **Aplicar**, porque recomeçar a gravação apaga o replay guardado. `Config::restarts_recording` decide a diferença.
