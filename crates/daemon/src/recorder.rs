@@ -40,6 +40,8 @@ const HEARTBEAT: i64 = TICKS_PER_SECOND / 2;
 /// Longest wait for a change on the screen. Saving a clip and stopping are
 /// noticed only after it.
 const PATIENCE: Duration = Duration::from_millis(100);
+/// Time between two looks for a monitor that is missing.
+const SEARCH: Duration = Duration::from_secs(5);
 /// Seconds after which everything that only the start needed is loaded.
 const SETTLED: i64 = 10;
 
@@ -496,6 +498,9 @@ impl<'a> VideoThread<'a> {
         let (mut last, mut sent) = (None, i64::MIN);
         let mut seconds = 0;
         let mut trim = Some(self.shared.epoch.ticks(counter()) / TICKS_PER_SECOND + SETTLED);
+        // When the picture was lost, and when to look for the chosen monitor.
+        let mut lost = Instant::now();
+        let mut search = Instant::now() + SEARCH;
         while !self.stop.load(Relaxed) {
             let mut now = self.ticker.wait();
             if now / TICKS_PER_SECOND != seconds {
@@ -509,6 +514,17 @@ impl<'a> VideoThread<'a> {
             if capture.is_none() && Instant::now() >= retry {
                 let cursor = self.config.capture.cursor;
                 match target
+            // The chosen monitor was off when the recording started, or came back
+            // after another one had to stand in for it.
+            let absent = capture.is_none() || !target.is(&self.config.capture.monitor);
+            if absent && Instant::now() >= search {
+                search = Instant::now() + SEARCH;
+                if Target::choose(&self.config.capture.monitor)
+                    .is_ok_and(|chosen| chosen.id != target.monitor.id)
+                {
+                    break;
+                }
+            }
                     .refresh()
                     .and_then(|()| Duplication::new(&target, size, encoder.surfaces(), cursor))
                 {
@@ -519,7 +535,12 @@ impl<'a> VideoThread<'a> {
                     Err(latch_capture::Error::DeviceLost) => return Err("a GPU reiniciou".into()),
                     // A mode change, a UAC prompt or the lock screen. The last
                     // picture is repeated until the desktop is back.
-                    Err(_) => retry = Instant::now() + Duration::from_millis(200),
+                    Err(e) => {
+                        retry = Instant::now() + Duration::from_millis(200);
+                        if lost.elapsed() > SEARCH {
+                            self.shared.fail(Some(format!("captura: {e}")));
+                        }
+                    }
                 }
             }
             let may_skip =
@@ -533,7 +554,7 @@ impl<'a> VideoThread<'a> {
                     Ok(Grab::New) => (last, new) = (Some(surface), true),
                     Ok(Grab::Unchanged) => {}
                     Err(latch_capture::Error::DeviceLost) => return Err("a GPU reiniciou".into()),
-                    Err(_) => capture = None,
+                    Err(_) => (capture, lost) = (None, Instant::now()),
                 }
                 now = self.ticker.catch_up();
             }

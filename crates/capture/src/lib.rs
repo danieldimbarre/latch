@@ -176,19 +176,32 @@ pub struct Target {
     luid: LUID,
 }
 
+/// The monitor called `id`, or the primary one if it is missing.
+fn choose(id: &str) -> Result<Found, Error> {
+    let mut found = find()?;
+    let index = found
+        .iter()
+        .position(|f| f.monitor.id == id)
+        .or_else(|| found.iter().position(|f| f.monitor.primary))
+        .unwrap_or(0);
+    if found.is_empty() { Err(Error::NoMonitor) } else { Ok(found.swap_remove(index)) }
+}
+
 impl Target {
+    /// The monitor that [`Target::open`] would open right now.
+    pub fn choose(id: &str) -> Result<Monitor, Error> {
+        choose(id).map(|f| f.monitor)
+    }
+
+    /// Whether this is the monitor that `id` asks for and not a substitute. An
+    /// empty `id` asks for the primary monitor.
+    pub fn is(&self, id: &str) -> bool {
+        if id.is_empty() { self.monitor.primary } else { self.monitor.id == id }
+    }
+
     /// Opens the monitor called `id`, or the primary one if it is missing.
     pub fn open(id: &str) -> Result<Self, Error> {
-        let mut found = find()?;
-        let index = found
-            .iter()
-            .position(|f| f.monitor.id == id)
-            .or_else(|| found.iter().position(|f| f.monitor.primary))
-            .unwrap_or(0);
-        if found.is_empty() {
-            return Err(Error::NoMonitor);
-        }
-        let Found { monitor, adapter, output, luid } = found.swap_remove(index);
+        let Found { monitor, adapter, output, luid } = choose(id)?;
         let (mut device, mut context) = (None, None);
         // SAFETY: the out pointers live until the call returns.
         unsafe {
