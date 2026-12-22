@@ -90,6 +90,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "latch-capture"
+version = "0.1.0"
+dependencies = [
+ "latch-core",
+ "latch-encode",
+ "latch-mux",
+ "windows",
+]
+
+[[package]]
 name = "latch-core"
 version = "0.1.0"
 dependencies = [

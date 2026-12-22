@@ -1,0 +1,229 @@
+//! Screen capture straight into encoder surfaces.
+//!
+//! A frame takes one step on the GPU: the video processor converts the desktop
+//! image to NV12, scales it if necessary, draws the cursor and writes into a
+//! texture that the encoder reads. None of this touches the 3D queue, which a
+//! game keeps busy, and nothing passes through system memory.
+
+mod cursor;
+mod duplication;
+mod processor;
+
+use std::fmt;
+
+use windows::{
+    Win32::{
+        Foundation::{HMODULE, LUID},
+        Graphics::{
+            Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1},
+            Direct3D11::{
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS,
+                D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice,
+                ID3D11Device, ID3D11DeviceContext,
+            },
+            Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput},
+            Gdi::{
+                DEVMODEW, DISPLAY_DEVICEW, ENUM_CURRENT_SETTINGS, EnumDisplayDevicesW,
+                EnumDisplaySettingsW,
+            },
+        },
+        UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext},
+    },
+    core::PCWSTR,
+};
+
+pub use duplication::Duplication;
+
+#[derive(Debug)]
+pub enum Error {
+    /// The chosen monitor is gone and there is no other.
+    NoMonitor,
+    /// The desktop cannot be captured right now: a mode change, the lock
+    /// screen or a UAC prompt. Opening the capture again later will work.
+    Interrupted,
+    /// The GPU was reset or removed. The device has to be created again.
+    DeviceLost,
+    Windows(windows::core::Error),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoMonitor => write!(f, "no monitor is connected"),
+            Self::Interrupted => write!(f, "the desktop is not available"),
+            Self::DeviceLost => write!(f, "the GPU was reset"),
+            Self::Windows(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<windows::core::Error> for Error {
+    fn from(e: windows::core::Error) -> Self {
+        use windows::Win32::{
+            Foundation::{E_ACCESSDENIED, E_INVALIDARG},
+            Graphics::Dxgi::*,
+        };
+        match e.code() {
+            DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_RESET | DXGI_ERROR_DEVICE_HUNG => {
+                Self::DeviceLost
+            }
+            DXGI_ERROR_ACCESS_LOST
+            | DXGI_ERROR_ACCESS_DENIED
+            | DXGI_ERROR_SESSION_DISCONNECTED
+            | DXGI_ERROR_MODE_CHANGE_IN_PROGRESS
+            | DXGI_ERROR_NOT_CURRENTLY_AVAILABLE
+            | DXGI_ERROR_INVALID_CALL
+            | E_ACCESSDENIED
+            | E_INVALIDARG => Self::Interrupted,
+            _ => Self::Windows(e),
+        }
+    }
+}
+
+/// What a capture tick produced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Grab {
+    /// The surface was filled with a new picture.
+    New,
+    /// Nothing changed since the last call. The surface was not touched.
+    Unchanged,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Monitor {
+    /// Display device name such as `\\.\DISPLAY1`.
+    pub id: String,
+    /// Model name reported by the monitor.
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub refresh: u32,
+    pub primary: bool,
+    /// Name of the GPU the monitor is connected to.
+    pub gpu: String,
+    /// PCI vendor of that GPU.
+    pub vendor: u32,
+}
+
+fn text(utf16: &[u16]) -> String {
+    let end = utf16.iter().position(|c| *c == 0).unwrap_or(utf16.len());
+    String::from_utf16_lossy(&utf16[..end])
+}
+
+struct Found {
+    monitor: Monitor,
+    adapter: IDXGIAdapter1,
+    output: IDXGIOutput,
+    luid: LUID,
+}
+
+fn find() -> Result<Vec<Found>, Error> {
+    // SAFETY: plain queries with correctly sized structures.
+    unsafe {
+        // Without this Windows reports scaled sizes on high DPI monitors.
+        SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
+        let mut found = Vec::new();
+        for adapter in (0..).map_while(|i| factory.EnumAdapters1(i).ok()) {
+            let gpu = adapter.GetDesc1()?;
+            for output in (0..).map_while(|i| adapter.EnumOutputs(i).ok()) {
+                let desc = output.GetDesc()?;
+                let device = PCWSTR(desc.DeviceName.as_ptr());
+                let mut mode =
+                    DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
+                let _ = EnumDisplaySettingsW(device, ENUM_CURRENT_SETTINGS, &mut mode);
+                let mut model = DISPLAY_DEVICEW {
+                    cb: size_of::<DISPLAY_DEVICEW>() as u32,
+                    ..Default::default()
+                };
+                let _ = EnumDisplayDevicesW(device, 0, &mut model, 0);
+                let area = desc.DesktopCoordinates;
+                found.push(Found {
+                    monitor: Monitor {
+                        id: text(&desc.DeviceName),
+                        name: text(&model.DeviceString),
+                        width: (area.right - area.left) as u32,
+                        height: (area.bottom - area.top) as u32,
+                        refresh: mode.dmDisplayFrequency,
+                        primary: area.left == 0 && area.top == 0,
+                        gpu: text(&gpu.Description),
+                        vendor: gpu.VendorId,
+                    },
+                    adapter: adapter.clone(),
+                    output,
+                    luid: gpu.AdapterLuid,
+                });
+            }
+        }
+        Ok(found)
+    }
+}
+
+pub fn monitors() -> Result<Vec<Monitor>, Error> {
+    Ok(find()?.into_iter().map(|f| f.monitor).collect())
+}
+
+/// A monitor and a device on the GPU that drives it. Capturing and encoding
+/// on the same GPU avoids copies over PCI Express.
+pub struct Target {
+    pub monitor: Monitor,
+    pub device: ID3D11Device,
+    pub context: ID3D11DeviceContext,
+    output: IDXGIOutput,
+    luid: LUID,
+}
+
+impl Target {
+    /// Opens the monitor called `id`, or the primary one if it is missing.
+    pub fn open(id: &str) -> Result<Self, Error> {
+        let mut found = find()?;
+        let index = found
+            .iter()
+            .position(|f| f.monitor.id == id)
+            .or_else(|| found.iter().position(|f| f.monitor.primary))
+            .unwrap_or(0);
+        if found.is_empty() {
+            return Err(Error::NoMonitor);
+        }
+        let Found { monitor, adapter, output, luid } = found.swap_remove(index);
+        let (mut device, mut context) = (None, None);
+        // SAFETY: the out pointers live until the call returns.
+        unsafe {
+            D3D11CreateDevice(
+                &adapter,
+                D3D_DRIVER_TYPE_UNKNOWN,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_VIDEO_SUPPORT
+                    | D3D11_CREATE_DEVICE_BGRA_SUPPORT
+                    // The driver's helper threads pay off for thousands of
+                    // draw calls. For one blit per frame they only add wakeups.
+                    | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS,
+                Some(&[D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0]),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )?;
+        }
+        let (Some(device), Some(context)) = (device, context) else {
+            return Err(Error::NoMonitor);
+        };
+        Ok(Self { monitor, device, context, output, luid })
+    }
+
+    /// Looks the monitor up again after a mode change, keeping the device. The
+    /// encoder can then continue without a gap in the replay.
+    pub fn refresh(&mut self) -> Result<(), Error> {
+        let same = |f: &Found| {
+            f.luid.LowPart == self.luid.LowPart
+                && f.luid.HighPart == self.luid.HighPart
+                && f.monitor.id == self.monitor.id
+        };
+        let found = find()?.into_iter().find(same).ok_or(Error::DeviceLost)?;
+        (self.monitor, self.output) = (found.monitor, found.output);
+        Ok(())
+    }
+}

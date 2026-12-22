@@ -9,6 +9,7 @@ repository = "https://github.com/danieldimbarre/latch"
 publish = false
 
 [workspace.dependencies]
+latch-capture = { path = "crates/capture" }
 latch-core = { path = "crates/core" }
 latch-encode = { path = "crates/encode" }
 latch-mux = { path = "crates/mux" }

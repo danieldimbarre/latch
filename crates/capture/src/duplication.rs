@@ -1,0 +1,94 @@
+//! DXGI desktop duplication.
+
+use windows::{
+    Win32::Graphics::{
+        Direct3D11::{ID3D11Device, ID3D11Texture2D},
+        Dxgi::{
+            Common::DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+            IDXGIOutput5, IDXGIOutputDuplication, IDXGIResource,
+        },
+    },
+    core::Interface,
+};
+
+use crate::{Error, Grab, Target, cursor::Cursor, processor::Processor};
+
+pub struct Duplication {
+    device: ID3D11Device,
+    duplication: IDXGIOutputDuplication,
+    processor: Processor,
+    cursor: Option<Cursor>,
+    /// Set until the first picture arrived.
+    fresh: bool,
+}
+
+/// Gives the frame back in any case. Windows cannot compose the next frame
+/// into this image while it is held. Under a fully loaded GPU, holding it
+/// until the next tick halved the number of captured frames.
+struct Held<'a>(&'a IDXGIOutputDuplication);
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        // SAFETY: a frame was acquired.
+        let _ = unsafe { self.0.ReleaseFrame() };
+    }
+}
+
+impl Duplication {
+    /// Starts capturing into `surfaces`, all of size `to`.
+    pub fn new(
+        target: &Target,
+        to: (u32, u32),
+        surfaces: &[ID3D11Texture2D],
+        cursor: bool,
+    ) -> Result<Self, Error> {
+        // SAFETY: the output belongs to the adapter of the device.
+        let duplication = unsafe {
+            let output: IDXGIOutput5 = target.output.cast()?;
+            // Asking for eight bit makes Windows convert HDR desktops.
+            output.DuplicateOutput1(&target.device, 0, &[DXGI_FORMAT_B8G8R8A8_UNORM])?
+        };
+        let mode = unsafe { duplication.GetDesc() }.ModeDesc;
+        let from = (mode.Width, mode.Height);
+        let processor = Processor::new(&target.device, &target.context, from, to, surfaces)?;
+        Ok(Self {
+            device: target.device.clone(),
+            duplication,
+            processor,
+            cursor: cursor.then(Cursor::default),
+            fresh: true,
+        })
+    }
+
+    /// Fills surface `index` if the desktop changed. Never waits.
+    pub fn grab(&mut self, index: usize) -> Result<Grab, Error> {
+        let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+        let mut resource: Option<IDXGIResource> = None;
+        // SAFETY: both out pointers are valid.
+        match unsafe { self.duplication.AcquireNextFrame(0, &mut info, &mut resource) } {
+            Ok(()) => {}
+            Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(Grab::Unchanged),
+            Err(e) => return Err(e.into()),
+        }
+        let _held = Held(&self.duplication);
+        let mut changed = info.LastPresentTime != 0 || self.fresh;
+        if let Some(cursor) = &mut self.cursor
+            && info.LastMouseUpdateTime != 0
+        {
+            cursor.moved(&info.PointerPosition);
+            if info.PointerShapeBufferSize > 0 {
+                cursor.load(&self.device, &self.duplication, info.PointerShapeBufferSize)?;
+            }
+            changed = true;
+        }
+        let Some(resource) = resource.filter(|_| changed) else { return Ok(Grab::Unchanged) };
+        let desktop = self.processor.input(&resource.cast::<ID3D11Texture2D>()?)?;
+        let cursor = match self.cursor.as_ref().and_then(Cursor::visible) {
+            Some((texture, area)) => Some((self.processor.input(texture)?, area)),
+            None => None,
+        };
+        self.processor.convert(desktop, cursor, index)?;
+        self.fresh = false;
+        Ok(Grab::New)
+    }
+}
