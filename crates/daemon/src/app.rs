@@ -228,7 +228,7 @@ pub struct App {
     settings: Option<Child>,
     last_clip: Option<PathBuf>,
     /// Hotkeys that another program owns.
-    problem: Option<String>,
+    taken: Vec<String>,
 }
 
 impl App {
@@ -264,7 +264,7 @@ impl App {
             hook: None,
             settings: None,
             last_clip: None,
-            problem: None,
+            taken: Vec::new(),
         };
         app.bind_hotkeys();
         app.watch_foreground();
@@ -458,12 +458,12 @@ impl App {
                 }
             }
         }
-        self.problem = (!taken.is_empty())
-            .then(|| format!("Outro programa já usa o atalho {}.", taken.join(" e ")));
-        if let Some(problem) = &self.problem {
+        if !taken.is_empty() {
+            let problem = format!("Outro programa já usa o atalho {}.", taken.join(" e "));
             log!("{problem}");
-            self.tray.complain(problem);
+            self.tray.complain(&problem);
         }
+        self.taken = taken;
     }
 
     fn save(&self, seconds: Option<u32>) {
@@ -591,7 +591,8 @@ impl App {
         Status {
             recording: self.recorder.is_running(),
             paused: self.paused,
-            error: status.error.or_else(|| self.problem.clone()),
+            error: status.error,
+            taken: self.taken.clone(),
             encoder: status.encoder,
             buffered_seconds: status.seconds,
             ram_mb: status.ram_mb,

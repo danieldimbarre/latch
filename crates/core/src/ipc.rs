@@ -10,7 +10,7 @@ use crate::config::Config;
 
 /// Bumped on every change to the messages below. Both executables ship
 /// together, so a mismatch means a stale process is still running.
-pub const PROTOCOL: u32 = 1;
+pub const PROTOCOL: u32 = 2;
 
 /// Name of the pipe. It contains the user, because two people can be logged in.
 pub fn pipe_name() -> String {
@@ -91,6 +91,8 @@ pub struct Status {
     /// Disk writes of the buffer since the start.
     pub written_mb: u32,
     pub last_clip: Option<String>,
+    /// Shortcuts that belong to another program.
+    pub taken: Vec<String>,
     /// Peak of each configured track, 0..=1. Empty while nothing is recorded.
     pub levels: Vec<f32>,
 }
