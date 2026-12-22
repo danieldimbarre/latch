@@ -191,6 +191,15 @@ struct Entry {
 
 const LEN_BITS: u32 = 26;
 
+/// Video that is missing for longer than this ends the replay before it. A
+/// clip must not jump over the time that was not recorded, and the sound of
+/// that time has no picture to belong to.
+const GAP: i64 = 5 * TICKS_PER_SECOND;
+/// GOPs before the first one of a clip that can hold sound for it. Sound runs
+/// ahead of video by what the encoder holds back. Of a still screen, which
+/// yields two frames per second, that is more than a whole GOP.
+const LEAD: usize = 2;
+
 #[derive(Clone, Debug)]
 struct Gop {
     /// Position in the log of offset 0.
@@ -270,7 +279,11 @@ impl Ring {
     /// dropped, because no decoder could use it.
     pub fn push(&mut self, packet: Packet<'_>) {
         debug_assert!(packet.data.len() < 1 << LEN_BITS && packet.track < 32);
+        let gap = packet.dts - self.last_dts > GAP;
         if packet.track == 0 && packet.key {
+            if gap {
+                self.clear();
+            }
             self.evict(packet.dts);
             self.gops.push_back(Gop {
                 base: self.head(),
@@ -278,6 +291,9 @@ impl Ring {
                 // Two seconds of 60 fps video and three audio tracks.
                 entries: Vec::with_capacity(self.gops.back().map_or(420, |g| g.entries.len() + 8)),
             });
+        }
+        if packet.track != 0 && gap {
+            return;
         }
         let head = self.head();
         let Some(gop) = self.gops.back_mut() else { return };
@@ -362,12 +378,12 @@ impl Ring {
         std::mem::take(&mut self.jobs)
     }
 
-    /// Drops GOPs that a save ending at `now` no longer needs. One extra GOP is
-    /// kept because its tail holds audio that belongs to the next key frame.
+    /// Drops GOPs that a save ending at `now` no longer needs, except the ones
+    /// with sound for the first that is left.
     fn evict(&mut self, now: i64) {
         let window = self.limits.seconds as i64 * TICKS_PER_SECOND;
-        while self.gops.len() > 2
-            && (now - self.gops[2].start >= window
+        while self.gops.len() > LEAD + 1
+            && (now - self.gops[LEAD + 1].start >= window
                 || self.head() - self.gops[0].base > self.limits.max_bytes)
         {
             self.gops.pop_front();
@@ -430,7 +446,7 @@ impl Ring {
         let first = self.gops.iter().rposition(|g| g.start <= from).unwrap_or(0);
         let start = self.gops.get(first)?.start;
         let mut samples = Vec::new();
-        for (i, gop) in self.gops.iter().enumerate().skip(first.saturating_sub(1)) {
+        for (i, gop) in self.gops.iter().enumerate().skip(first.saturating_sub(LEAD)) {
             for e in &gop.entries {
                 let track = (e.packed >> LEN_BITS & 31) as u8;
                 let dts = gop.start + e.dts as i64;
@@ -670,7 +686,8 @@ mod tests {
         for job in late {
             job.run(&store).unwrap();
         }
-        assert!(store.written.load(Ordering::Relaxed) < 20 << 20);
+        // Of 120 MB. The window and the GOPs around it are 10 s of 2 MB each.
+        assert!(store.written.load(Ordering::Relaxed) < 24 << 20);
     }
 
     #[test]
@@ -688,6 +705,64 @@ mod tests {
         let mut ring = Ring::new(Limits { seconds: 600, max_bytes: 32 << 20 }, 0, false);
         feed(&mut ring, None, 0..6000, 34_952);
         assert!(ring.usage().bytes <= 40 << 20);
+    }
+
+    #[test]
+    fn sound_without_a_picture_is_not_kept() {
+        let mut ring = Ring::new(limits(600), 0, false);
+        feed(&mut ring, None, 0..600, 900);
+        let before = ring.usage().bytes;
+        let sound = |ring: &mut Ring, seconds: std::ops::Range<i64>| {
+            for n in seconds.start * 50..seconds.end * 50 {
+                let dts = n * TICKS_PER_SECOND / 50;
+                ring.push(Packet {
+                    track: 1,
+                    key: true,
+                    dts,
+                    composition_offset: 0,
+                    data: &[1; 400],
+                });
+            }
+        };
+        // The monitor is gone for an hour, more than an index entry can express.
+        sound(&mut ring, 10..3610);
+        assert!(ring.usage().bytes < before + 6 * 50 * 400);
+        assert_eq!(ring.usage().ticks, 599 * FRAME);
+        let back = 3610 * 60;
+        feed(&mut ring, None, back..back + 300, 900);
+        let snapshot = ring.snapshot(ring.last_video_dts(), 600).unwrap();
+        assert_eq!(snapshot.start, back * FRAME);
+        check(&snapshot, None, 900);
+    }
+
+    #[test]
+    fn a_still_screen_keeps_the_sound_of_the_first_second() {
+        let mut ring = Ring::new(limits(8), 0, false);
+        let frame = TICKS_PER_SECOND * 58 / 100;
+        for n in 0..4000i64 {
+            let now = n * TICKS_PER_SECOND / 50;
+            ring.push(Packet {
+                track: 1,
+                key: true,
+                dts: now - TICKS_PER_SECOND / 6,
+                composition_offset: 0,
+                data: &[1; 40],
+            });
+            // Five frames stay in the encoder.
+            if now / frame != (now - TICKS_PER_SECOND / 50) / frame && now / frame >= 5 {
+                let i = now / frame - 5;
+                ring.push(Packet {
+                    track: 0,
+                    key: i % 4 == 0,
+                    dts: i * frame,
+                    composition_offset: 0,
+                    data: &[0; 900],
+                });
+            }
+        }
+        let snapshot = ring.snapshot(ring.last_video_dts(), 8).unwrap();
+        let first = snapshot.samples.iter().filter(|s| s.track == 1).map(|s| s.dts).min().unwrap();
+        assert!(first <= snapshot.start, "sound starts {} late", first - snapshot.start);
     }
 
     #[test]
