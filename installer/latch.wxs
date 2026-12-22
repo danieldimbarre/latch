@@ -1,0 +1,64 @@
+<!--
+  Installs for the current user only, so nobody has to be an administrator.
+
+  wix build installer/latch.wxs -arch x64 -d Version=1.2.3 -d Bin=target/release -o latch.msi
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Latch" Manufacturer="Latch" Version="$(Version)" Language="1046" Codepage="1252"
+           Scope="perUser" UpgradeCode="EBF5676D-873C-4F4F-88C8-8DD8687078F1">
+    <SummaryInformation Description="Replay instantâneo para Windows" />
+    <MajorUpgrade AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="Uma versão mais nova do Latch já está instalada." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <Icon Id="latch.ico" SourceFile="assets/latch.ico" />
+    <Property Id="ARPPRODUCTICON" Value="latch.ico" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/danieldimbarre/latch" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+
+    <!-- Windows Installer forgets a folder that is not the usual one. Updates
+         and the removal have to find it again. -->
+    <Property Id="INSTALLFOLDER" Secure="yes">
+      <RegistrySearch Id="FindFolder" Root="HKCU" Key="Software\Latch" Name="Folder" Type="raw" />
+    </Property>
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="Latch" />
+      </Directory>
+    </StandardDirectory>
+
+    <Feature Id="Main">
+      <Component Id="Programs" Guid="C2FE55B4-65B1-4F87-BC1C-8AA87005BC4F" Directory="INSTALLFOLDER">
+        <!-- What is installed for one user needs a registry value as its key. -->
+        <RegistryValue Root="HKCU" Key="Software\Latch" Name="Folder" Type="string"
+                       Value="[INSTALLFOLDER]" KeyPath="yes" />
+        <File Id="latch.exe" Source="$(Bin)/latch.exe" />
+        <File Id="latch_settings.exe" Source="$(Bin)/latch-settings.exe" />
+        <File Id="latch_bench.exe" Source="$(Bin)/latch-bench.exe" />
+        <Shortcut Id="StartMenu" Directory="ProgramMenuFolder" Name="Latch" Target="[#latch.exe]"
+                  WorkingDirectory="INSTALLFOLDER" Icon="latch.ico" />
+        <RemoveFolder Id="RemoveFolder" On="uninstall" />
+      </Component>
+    </Feature>
+    <StandardDirectory Id="ProgramMenuFolder" />
+
+    <!-- Files that are in use would need a restart of Windows. An older version
+         is closed before the new one looks at them. -->
+    <CustomAction Id="Close" Directory="INSTALLFOLDER" Return="ignore"
+                  ExeCommand="&quot;[INSTALLFOLDER]latch.exe&quot; --close" />
+    <!-- Also stops starting with Windows. The configuration and the clips stay. -->
+    <CustomAction Id="Leave" Directory="INSTALLFOLDER" Return="ignore"
+                  ExeCommand="&quot;[INSTALLFOLDER]latch.exe&quot; --uninstall" />
+    <CustomAction Id="Launch" Directory="INSTALLFOLDER" Return="asyncNoWait"
+                  ExeCommand="&quot;[INSTALLFOLDER]latch.exe&quot;" />
+    <InstallExecuteSequence>
+      <Custom Action="Close" Before="InstallValidate"
+              Condition="WIX_UPGRADE_DETECTED OR (Installed AND NOT REMOVE)" />
+      <Custom Action="Leave" Before="InstallValidate"
+              Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+      <!-- Not when installed by a script without a window. -->
+      <Custom Action="Launch" After="InstallFinalize" Condition="NOT Installed AND UILevel &gt; 2" />
+    </InstallExecuteSequence>
+  </Package>
+</Wix>
