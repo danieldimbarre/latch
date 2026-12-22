@@ -19,7 +19,10 @@ use std::{
     io,
     ops::{Deref, DerefMut},
     ptr::NonNull,
-    sync::{Arc, Mutex, RwLock},
+    sync::{
+        Arc, Mutex, RwLock,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
 };
 
 use crate::media::{Packet, TICKS_PER_SECOND};
@@ -129,6 +132,8 @@ enum Place {
 /// A sealed block. Snapshots keep it alive after the ring has dropped it.
 pub struct Block {
     place: RwLock<Place>,
+    /// Says the same as `place` without waiting for a clip that reads the block.
+    in_ram: AtomicBool,
 }
 
 impl Block {
@@ -150,7 +155,7 @@ impl Block {
     }
 
     fn in_ram(&self) -> bool {
-        matches!(&*self.place.read().unwrap(), Place::Ram(_))
+        self.in_ram.load(Relaxed)
     }
 }
 
@@ -174,6 +179,7 @@ impl SpillJob {
             Place::Disk(_) => return Ok(()),
         }
         *self.block.place.write().unwrap() = Place::Disk(disk);
+        self.block.in_ram.store(false, Relaxed);
         Ok(())
     }
 }
@@ -326,7 +332,8 @@ impl Ring {
     fn seal(&mut self) {
         let full = std::mem::take(&mut self.open);
         self.fill = 0;
-        self.blocks.push_back(Arc::new(Block { place: RwLock::new(Place::Ram(full)) }));
+        let place = RwLock::new(Place::Ram(full));
+        self.blocks.push_back(Arc::new(Block { place, in_ram: AtomicBool::new(true) }));
         if self.has_store {
             let kept = self.ram_bytes() - self.pending_bytes();
             if kept > self.ram_budget {
@@ -670,6 +677,36 @@ mod tests {
         assert_eq!(after.ram_bytes + after.disk_bytes, before.ram_bytes + before.disk_bytes);
         assert!(ring.blocks.front().unwrap().in_ram() && !ring.blocks.back().unwrap().in_ram());
         check(&ring.snapshot(ring.last_video_dts(), 30).unwrap(), Some(&store), 34_952);
+    }
+
+    /// Reading a block for a clip may take as long as the disk of the clip. The
+    /// capture asks the ring for its size meanwhile and must not wait.
+    #[test]
+    fn a_slow_clip_does_not_block_the_ring() {
+        let store = MemoryStore::default();
+        let mut ring = Ring::new(limits(30), 0, true);
+        let data = vec![7; BLOCK_SIZE];
+        for n in 0..5 {
+            let dts = n * TICKS_PER_SECOND;
+            ring.push(Packet { track: 0, key: true, dts, composition_offset: 0, data: &data });
+        }
+        let job = ring.take_jobs().remove(0);
+        let snapshot = ring.snapshot(ring.last_video_dts(), 30).unwrap();
+        std::thread::scope(|scope| {
+            let mut first = true;
+            snapshot
+                .for_each_block(Some(&store), |_| {
+                    if std::mem::take(&mut first) {
+                        scope.spawn(|| job.run(&store).unwrap());
+                        // Now the writer waits for this reader.
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                        assert_eq!(ring.usage().disk_bytes, 0);
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        });
+        assert_eq!(ring.usage().disk_bytes, BLOCK_SIZE as u64);
     }
 
     #[test]
