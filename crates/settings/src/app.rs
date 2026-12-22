@@ -292,8 +292,16 @@ impl App {
                 painter.text(at + down, Align2::LEFT_CENTER, words, font, color)
             };
             let (dot, first, second) = if let Some(cause) = &failed {
-                let help = if pending { "Aplicar tenta de novo com as mudanças." } else { "" };
-                (BAD, cause.clone(), help.to_string())
+                // A second sentence says what helps.
+                let parts = cause.split_once(". ");
+                match parts.filter(|(_, help)| help.starts_with(char::is_uppercase)) {
+                    Some((cause, help)) => (BAD, format!("{cause}."), help.into()),
+                    None if pending => {
+                        let help = "Aplicar tenta de novo com as mudanças.";
+                        (BAD, cause.clone(), help.into())
+                    }
+                    None => (BAD, cause.clone(), String::new()),
+                }
             } else if pending && kept > 0 {
                 let words =
                     format!("Aplicar reinicia a gravação e apaga os {} guardados.", clock(kept));
