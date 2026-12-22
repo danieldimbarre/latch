@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use windows::{
     Win32::Graphics::{
-        Direct3D11::{ID3D11Device, ID3D11Texture2D},
+        Direct3D11::{D3D11_TEXTURE2D_DESC, ID3D11Device, ID3D11Texture2D},
         Dxgi::{
             Common::{
                 DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_MODE_ROTATION_ROTATE90,
@@ -106,7 +106,12 @@ impl Duplication {
             changed = true;
         }
         let Some(resource) = resource.filter(|_| changed) else { return Ok(Grab::Unchanged) };
-        let desktop = self.processor.input(&resource.cast::<ID3D11Texture2D>()?)?;
+        let desktop: ID3D11Texture2D = resource.cast()?;
+        if info.LastPresentTime == 0 && !self.fresh && !self.usual(&desktop) {
+            // The cursor shows up in its new place with the next picture.
+            return Ok(Grab::Unchanged);
+        }
+        let desktop = self.processor.input(&desktop)?;
         let cursor = match self.cursor.as_ref().and_then(Cursor::visible) {
             Some((texture, area)) => Some((self.processor.input(texture)?, area)),
             None => None,
@@ -114,5 +119,14 @@ impl Duplication {
         self.processor.convert(desktop, cursor, index)?;
         self.fresh = false;
         Ok(Grab::New { pictures: info.AccumulatedFrames })
+    }
+
+    /// Whether this is the kind of texture that was asked for. Some drivers
+    /// hand over something else when only the cursor moved.
+    fn usual(&self, desktop: &ID3D11Texture2D) -> bool {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: the out pointer is valid.
+        unsafe { desktop.GetDesc(&mut desc) };
+        desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM && (desc.Width, desc.Height) == self.processor.raw
     }
 }
