@@ -399,17 +399,19 @@ impl Encoder for MfEncoder {
             sample.AddBuffer(&buffer)?;
             sample.SetSampleTime(units(pts))?;
             sample.SetSampleDuration(units(self.frame_ticks))?;
+            let start = Instant::now();
             loop {
-                self.wanted -= 1;
                 match self.transform.ProcessInput(0, &sample, 0) {
-                    // Some drivers ask for a picture and refuse it all the same,
-                    // until they ask again.
-                    Err(e) if e.code() == MF_E_NOTACCEPTING => {
-                        self.wait(sink, |this| this.wanted > 0)?;
+                    // Some drivers ask for a picture and refuse it all the same.
+                    // Nobody says whether they ask again, so this just retries.
+                    Err(e) if e.code() == MF_E_NOTACCEPTING && start.elapsed() < PATIENCE => {
+                        self.listen(sink)?;
+                        std::thread::sleep(Duration::from_millis(1));
                     }
                     result => break result.map_err(|e| self.explain(e))?,
                 }
             }
+            self.wanted -= 1;
             self.frames.push((pts, surface));
             self.listen(sink)
         }
