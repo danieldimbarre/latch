@@ -21,7 +21,7 @@ O buffer é uma sequência de blocos de 1 MiB. O conteúdo deles já é o `mdat`
 O lugar de um bloco é decidido quando ele fica cheio:
 
 - **Memória:** nada vai para o disco até você salvar.
-- **Disco:** cada bloco é escrito uma vez, com prioridade de E/S baixa.
+- **Disco:** cada bloco é escrito uma vez, com prioridade de E/S baixa. Se mais de 8 MB ficarem à espera, a prioridade volta ao normal até o disco alcançar.
 - **Misto:** parte dos blocos fica na RAM durante toda a vida deles e nunca toca o SSD. O limite acompanha a memória livre do sistema. Quando um jogo ocupa a RAM, os blocos vão para o disco.
 
 No disco há um único arquivo temporário, aberto sem o cache do Windows. Ele é apagado pelo próprio sistema quando o Latch fecha, mesmo em caso de falha. O espaço é reservado em passos de 256 MiB para o arquivo ficar em um pedaço só.

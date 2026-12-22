@@ -32,6 +32,7 @@ A conclusão guiou o resto: otimizar o código em Rust não muda nada. Só ajuda
 | Três B-frames em pirâmide | Mesma CPU que um ou sete |
 | Dois quadros em voo | Igual a quatro com a GPU cheia e 67 MB a menos. Com um só, há travadas de até 25 ms |
 | Ler o áudio com um timer de 20 ms | 24 Mc/s e 49 despertares por segundo. Com eventos, 32 a 38 Mc/s e 301 despertares, porque cada fonte avisa a cada 10 ms |
+| Escrever com prioridade de disco baixa até acumular 8 MB | Com outro programa lendo 3,5 GB/s sem parar, a prioridade baixa deixou passar cerca de uma escrita de 1 MB por segundo, e a normal, todas as 25 pedidas. O buffer se acumulava na memória, e o Latch chegou a 305 MB. Agora ele troca de prioridade até alcançar, e ficou em 40 MB no mesmo teste |
 | Reservar o arquivo do buffer em passos | Um terço do custo de CPU por bloco na primeira volta. A velocidade é a mesma |
 | Devolver a memória da inicialização após 10 s | Memória residente de 179 para 13 MB, sem contar o buffer |
 | Desligar as threads internas do Direct3D | Pior quadro de 3,6 ms, contra 6 a 7 ms |
@@ -49,7 +50,8 @@ A conclusão guiou o resto: otimizar o código em Rust não muda nada. Só ajuda
 | Pedir o quadro em fatias de 1 ou 4 ms, ou com prioridade de GPU 7 | Com a placa a 100 %, a mesma perda que uma espera única. As imagens não chegam à captura, por mais que se pergunte |
 | Manter o compositor do Windows acordado (`DwmFlush`, relógio do compositor, `DCompositionBoostCompositorClock`) | Mesma perda de quadros com a placa a 100 % |
 | Prender a captura à atualização do monitor | O melhor instante muda de uma gravação para outra, então uma fase fixa não serve |
-| Aceitar também RGBA na Desktop Duplication | Mesmo FPS e mesmos quadros, com um jogo em BGRA. Falta medir com um jogo em RGBA |
+| Aceitar também RGBA na Desktop Duplication | Com um jogo que desenha em RGBA, o Windows entregou BGRA nos dois casos, com o mesmo FPS e os mesmos quadros |
+| Escrever o buffer sempre com prioridade de disco normal | Não é preciso. Basta mudar para a normal quando há atraso, e o jogo continua na frente no resto do tempo |
 | Prealocar o arquivo inteiro do buffer | Mesma velocidade que reservar em passos, ocupando o espaço desde o início |
 | `target-cpu=native` | Só afeta o 1 % que é código do Latch e impediria o programa de rodar em outros PCs |
 | Ajustes extras de QP por tipo de quadro | Pior qualidade pelo mesmo tamanho |
@@ -70,6 +72,8 @@ Medido em 1440p60 com quadros sintéticos que pesam como os de um jogo, na Arc B
 - **O caminho direto vem primeiro.** Com o mesmo quantizador, o do Windows gera arquivos de 1,3 a 2,2 vezes maiores. A qualidade dos dois não foi comparada.
 - **AV1 sem B-frames neste caminho.** Com três, a velocidade cai para 34 fps nesta placa, e a gravação não acompanha 60 fps. Mudar o preset de velocidade não ajudou. Pelo oneVPL os B-frames não custam nada.
 - **A escala do quantizador muda com o driver.** O AV1 vai de 0 a 255, mas o codificador que a Intel registra no Windows usa de 1 a 63. O Latch pergunta a faixa e converte.
+- **O quantizador vai em duas propriedades.** `AVEncVideoEncodeQP` tem um valor padrão antes dos valores de cada tipo de quadro, e `AVEncVideoEncodeFrameTypeQP` não tem. O driver da Intel usa só o valor padrão em HEVC e H.264, e em AV1 recusa a primeira. O Latch preenche as duas. Se nenhuma for aceita, resta a escala de qualidade, que não equivale ao quantizador: em AV1 ela deu 9 KB por quadro em vez de 60 a 73 KB.
+- **A velocidade oscila.** No mesmo dia e com o mesmo programa, o AV1 direto ficou entre 173 e 359 fps, e pelo Windows, entre 107 e 383. A tabela mostra o que a placa alcança livre. Diferenças menores que isso não dizem nada.
 
 ## NVIDIA (NVENC)
 
@@ -78,6 +82,9 @@ Nada aqui foi medido, porque a máquina de desenvolvimento não tem uma placa NV
 - Quantizador constante, preset P4 e ajuste para alta qualidade.
 - Três B-frames com o do meio como referência, se a placa aceitar.
 - Sem duas passadas, look-ahead, AQ ou predição ponderada. Esses recursos usam os núcleos CUDA, que são do jogo.
+- Três superfícies de folga além dos B-frames, o mínimo que a NVIDIA pede.
+- Quando o codificador responde que está ocupado, o Latch busca o que já ficou pronto e tenta de novo, por até 5 s.
+- As placas GeForce limitam as gravações simultâneas. Se o limite for atingido, a mensagem de erro diz isso.
 - O quantizador dos B-frames é um chute (6/5 do normal em AV1, +2 nos outros) e precisa de um teste de qualidade.
 
 ## Prova de 20 minutos
@@ -122,3 +129,14 @@ O codificador e o disco acompanharam sem atraso. Os quadros que faltam são imag
 - O bitrate não tem teto. A qualidade é fixa e o tamanho varia com a cena. O limite do buffer em megabytes evita surpresas, encurtando o replay.
 - Pular quadros gera um arquivo de taxa variável. Alguns editores não lidam bem com isso, e a opção pode ser desligada.
 - A exclusão de um aplicativo na faixa do desktop cobre o processo e os filhos diretos, não os netos.
+- Em notebooks com duas placas, o Windows só entrega a tela à placa em que o monitor está ligado. Se ele abrir o Latch na outra, a janela explica qual ajuste do Windows resolve.
+
+## Falta testar em outro hardware
+
+A máquina de desenvolvimento tem uma placa Intel. O que segue depende de outra placa ou de outro monitor:
+
+- NVIDIA e AMD em geral: velocidade, perda no jogo e qualidade. `latch-bench` mostra as duas primeiras em cerca de um minuto.
+- Preset P3 e padrões de quantizador no NVENC.
+- AMF, o caminho direto da AMD. Hoje essas placas usam o do Windows.
+- AV1 em 1080p na série RX 7000, que codifica 1082 linhas e depende do player para cortar as que sobram.
+- HDR. O Windows entrega a imagem já convertida para SDR, e a conversão dele não foi avaliada.
