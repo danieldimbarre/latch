@@ -37,6 +37,9 @@ const MB: u64 = 1 << 20;
 /// A static picture is still encoded this often, so that a clip never ends
 /// long before the moment it was saved.
 const HEARTBEAT: i64 = TICKS_PER_SECOND / 2;
+/// Longest wait for a change on the screen. Saving a clip and stopping are
+/// noticed only after it.
+const PATIENCE: Duration = Duration::from_millis(100);
 /// Seconds after which everything that only the start needed is loaded.
 const SETTLED: i64 = 10;
 
@@ -401,6 +404,13 @@ impl Ticker {
         }
         due
     }
+
+    /// The frame that is due right now, after waiting for something else.
+    fn catch_up(&mut self) -> i64 {
+        let now = self.epoch.ticks(counter()) * self.fps / TICKS_PER_SECOND;
+        self.next = self.next.max(now);
+        self.ticks(self.next)
+    }
 }
 
 impl Drop for Ticker {
@@ -476,7 +486,7 @@ impl<'a> VideoThread<'a> {
         let mut seconds = 0;
         let mut trim = Some(self.shared.epoch.ticks(counter()) / TICKS_PER_SECOND + SETTLED);
         while !self.stop.load(Relaxed) {
-            let now = self.ticker.wait();
+            let mut now = self.ticker.wait();
             if now / TICKS_PER_SECOND != seconds {
                 seconds = now / TICKS_PER_SECOND;
                 if trim.is_some_and(|at| seconds >= at) {
@@ -501,23 +511,23 @@ impl<'a> VideoThread<'a> {
                     Err(_) => retry = Instant::now() + Duration::from_millis(200),
                 }
             }
+            let may_skip =
+                self.config.capture.skip_static && self.shared.waiting.load(Relaxed) == 0;
+            let patience = if may_skip { PATIENCE } else { Duration::ZERO };
             let mut new = false;
             // Without a free surface the GPU is far behind. Skipping the frame
             // is the only thing that helps it.
             if let (Some(source), Some(surface)) = (&mut capture, encoder.free_surface()) {
-                match source.grab(surface) {
+                match source.grab(surface, patience) {
                     Ok(Grab::New) => (last, new) = (Some(surface), true),
                     Ok(Grab::Unchanged) => {}
                     Err(latch_capture::Error::DeviceLost) => return Err("a GPU reiniciou".into()),
                     Err(_) => capture = None,
                 }
+                now = self.ticker.catch_up();
             }
             let Some(surface) = last else { continue };
-            let idle = self.config.capture.skip_static
-                && !new
-                && now - sent < HEARTBEAT
-                && self.shared.waiting.load(Relaxed) == 0;
-            if idle {
+            if may_skip && !new && now - sent < HEARTBEAT {
                 continue;
             }
             sent = now;
