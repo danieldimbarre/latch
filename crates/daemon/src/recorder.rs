@@ -857,7 +857,7 @@ mod tests {
     impl BlockStore for BusyDisk {
         fn write(&self, _: u32, _: &[u8]) -> io::Result<()> {
             let hurry = self.hurry.load(Relaxed);
-            std::thread::sleep(Duration::from_millis(if hurry { 1 } else { 100 }));
+            std::thread::sleep(Duration::from_millis(if hurry { 1 } else { 50 }));
             self.writes.lock().unwrap().push(hurry);
             Ok(())
         }
@@ -881,20 +881,34 @@ mod tests {
         let writer =
             spawn("buffer", move || write_blocks(&*store, &queue, &owner, [limits, limits]));
         let data = vec![1; MB as usize];
-        let mut most = 0;
-        for n in 0..100 {
-            let dts = n * TICKS_PER_SECOND;
-            shared.push(Packet { track: 0, key: true, dts, composition_offset: 0, data: &data });
-            most = most.max(shared.ring.lock().unwrap().usage().ram_bytes);
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        let used = || shared.ring.lock().unwrap().usage().ram_bytes;
+        // Returns the most memory that was in use.
+        let push = |range: std::ops::Range<i64>| {
+            let mut most = 0;
+            for n in range {
+                let dts = n * TICKS_PER_SECOND;
+                let packet =
+                    Packet { track: 0, key: true, dts, composition_offset: 0, data: &data };
+                shared.push(packet);
+                most = most.max(used());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // Once it has caught up it gives way again.
+            let start = Instant::now();
+            while used() > 2 * MB || disk.writes.lock().unwrap().last() != Some(&false) {
+                assert!(start.elapsed() < Duration::from_secs(10), "it never catches up");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            most
+        };
+        push(0..4);
+        assert!(disk.writes.lock().unwrap().iter().all(|hurry| !hurry), "nothing was late");
+        let most = push(4..100);
         // What arrives during one slow write comes on top.
         assert!(most < (BACKLOG as u64 + 40) * MB, "{} MB", most / MB);
+        assert!(disk.writes.lock().unwrap().contains(&true));
         drop(shared);
         writer.join().unwrap();
-        let writes = disk.writes.lock().unwrap();
-        assert!(!writes[0] && !writes.last().unwrap(), "gives way again once it caught up");
-        assert!(writes.iter().any(|hurry| *hurry));
     }
 
     #[test]
