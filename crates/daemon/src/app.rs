@@ -421,7 +421,6 @@ impl App {
         for (id, text) in [(1, &keys.save), (2, &keys.save_short), (3, &keys.toggle)] {
             // SAFETY: the window belongs to this thread.
             unsafe {
-                let _ = UnregisterHotKey(Some(self.window), id);
                 let Some(key) = Hotkey::parse(text) else { continue };
                 let modifiers = HOT_KEY_MODIFIERS(key.modifiers) | MOD_NOREPEAT;
                 if RegisterHotKey(Some(self.window), id, modifiers, key.key).is_err() {
@@ -442,6 +441,11 @@ impl App {
         let mut folder = clip_folder(&self.config);
         if self.config.save.game_folders {
             folder.push(&name);
+        }
+        // All of them first, because a key may move from one to another.
+        for id in 1..=3 {
+            // SAFETY: the window belongs to this thread.
+            let _ = unsafe { UnregisterHotKey(Some(self.window), id) };
         }
         let (sender, waker) = (self.saves.0.clone(), Waker::new(self.window));
         self.recorder.save(ClipRequest { seconds, folder, name }, move |result| {
