@@ -25,8 +25,12 @@ pub struct Processor {
     /// Where the desktop lands in the output.
     area: RECT,
     scale: (f64, f64),
+    /// Size of the desktop as the panel scans it.
+    pub raw: (u32, u32),
     /// Whether a second stream can carry the cursor.
-    blends: bool,
+    pub blends: bool,
+    /// Whether the picture stands upright.
+    pub rotates: bool,
 }
 
 /// Fits `from` into `to`, centred, keeping the aspect ratio. Edges are even
@@ -118,6 +122,9 @@ impl Processor {
                 DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
             );
             context.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&area));
+            // Drivers ignore what they do not know, so this may stay sideways.
+            let known = D3D11_VIDEO_PROCESSOR_FEATURE_CAPS_ROTATION.0 as u32;
+            let rotates = turns == 0 || caps.FeatureCaps & known != 0;
             if turns != 0 {
                 let rotation = D3D11_VIDEO_PROCESSOR_ROTATION(turns);
                 context.VideoProcessorSetStreamRotation(&processor, 0, true, rotation);
@@ -150,7 +157,9 @@ impl Processor {
                     (area.bottom - area.top) as f64 / from.1 as f64,
                 ),
                 area,
+                raw,
                 blends: caps.MaxInputStreams >= 2,
+                rotates,
             })
         }
     }

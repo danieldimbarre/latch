@@ -636,6 +636,9 @@ impl<'a> VideoThread<'a> {
                     .and_then(|()| Duplication::new(&target, size, encoder.surfaces(), cursor))
                 {
                     Ok(new) => {
+                        if let Some(missing) = new.missing() {
+                            log!("the driver cannot {missing}");
+                        }
                         capture = Some(new);
                         self.shared.fail(None);
                     }

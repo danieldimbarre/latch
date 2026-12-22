@@ -73,6 +73,15 @@ impl Duplication {
         })
     }
 
+    /// What the driver cannot do, although this monitor needs it.
+    pub fn missing(&self) -> Option<&'static str> {
+        match &self.processor {
+            p if !p.rotates => Some("turn the picture of this monitor upright"),
+            p if !p.blends && self.cursor.is_some() => Some("draw the cursor"),
+            _ => None,
+        }
+    }
+
     /// Fills surface `index` if the desktop changed, or as soon as it does
     /// within `wait`. A waiting thread costs nothing.
     pub fn grab(&mut self, index: usize, wait: Duration) -> Result<Grab, Error> {
