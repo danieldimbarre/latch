@@ -8,20 +8,24 @@ use std::{
         io::AsRawHandle,
     },
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering::Relaxed},
 };
 
 use latch_core::ring::{BLOCK_SIZE, BlockStore};
 use windows::Win32::{
     Foundation::HANDLE,
     Storage::FileSystem::{
-        FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, FILE_ATTRIBUTE_TEMPORARY,
-        FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_NO_BUFFERING, FILE_IO_PRIORITY_HINT_INFO,
-        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileIoPriorityHintInfo,
-        IoPriorityHintLow, SetFileInformationByHandle,
+        FILE_ALLOCATION_INFO, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NOT_CONTENT_INDEXED,
+        FILE_ATTRIBUTE_TEMPORARY, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_NO_BUFFERING,
+        FILE_IO_PRIORITY_HINT_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FileAllocationInfo, FileIoPriorityHintInfo, IoPriorityHintLow, SetFileInformationByHandle,
     },
 };
 
 const PREFIX: &str = ".latch-buffer-";
+/// Disk space is reserved in steps of this size. The file stays in one piece
+/// although other programs write too, and the file system has less to log.
+const STEP: u64 = 256 << 20;
 
 /// One file with slots of [`BLOCK_SIZE`].
 ///
@@ -32,6 +36,7 @@ pub struct DiskStore {
     writer: std::fs::File,
     /// Reading a clip must not wait for the writer.
     reader: std::fs::File,
+    reserved: AtomicU64,
 }
 
 impl DiskStore {
@@ -72,7 +77,27 @@ impl DiskStore {
                 size_of_val(&hint) as u32,
             );
         }
-        Ok(Self { writer, reader })
+        Ok(Self { writer, reader, reserved: AtomicU64::new(0) })
+    }
+
+    /// Makes room for the file to grow to `end`. If this fails the write will
+    /// report why.
+    fn reserve(&self, end: u64) {
+        if end <= self.reserved.load(Relaxed) {
+            return;
+        }
+        let size = end.next_multiple_of(STEP);
+        let info = FILE_ALLOCATION_INFO { AllocationSize: size as i64 };
+        // SAFETY: the structure matches the information class.
+        let _ = unsafe {
+            SetFileInformationByHandle(
+                HANDLE(self.writer.as_raw_handle()),
+                FileAllocationInfo,
+                (&raw const info).cast(),
+                size_of_val(&info) as u32,
+            )
+        };
+        self.reserved.store(size, Relaxed);
     }
 }
 
@@ -93,6 +118,7 @@ fn offset(slot: u32) -> u64 {
 
 impl BlockStore for DiskStore {
     fn write(&self, slot: u32, data: &[u8]) -> io::Result<()> {
+        self.reserve(offset(slot + 1));
         match self.writer.seek_write(data, offset(slot))? {
             n if n == data.len() => Ok(()),
             _ => Err(io::ErrorKind::WriteZero.into()),

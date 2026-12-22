@@ -23,6 +23,7 @@ use windows::{
     Win32::{
         Foundation::{CloseHandle, HANDLE},
         System::{
+            ProcessStatus::K32EmptyWorkingSet,
             SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX},
             Threading::*,
         },
@@ -36,6 +37,8 @@ const MB: u64 = 1 << 20;
 /// A static picture is still encoded this often, so that a clip never ends
 /// long before the moment it was saved.
 const HEARTBEAT: i64 = TICKS_PER_SECOND / 2;
+/// Seconds after which everything that only the start needed is loaded.
+const SETTLED: i64 = 10;
 
 /// State shared by the threads of one recording.
 struct Shared {
@@ -323,6 +326,13 @@ fn write_blocks(
     }
 }
 
+/// Starting the graphics driver touches more than 100 MB that are never used
+/// again. This hands them back; whatever is needed after all returns by itself.
+fn release_startup_memory() {
+    // SAFETY: only affects which pages are resident.
+    let _ = unsafe { K32EmptyWorkingSet(GetCurrentProcess()) };
+}
+
 /// Memory the buffer may use, given what it uses now.
 fn ram_budget(config: &Config, used: u64) -> u64 {
     match config.buffer.mode {
@@ -464,10 +474,15 @@ impl<'a> VideoThread<'a> {
         let mut retry = Instant::now();
         let (mut last, mut sent) = (None, i64::MIN);
         let mut seconds = 0;
+        let mut trim = Some(self.shared.epoch.ticks(counter()) / TICKS_PER_SECOND + SETTLED);
         while !self.stop.load(Relaxed) {
             let now = self.ticker.wait();
             if now / TICKS_PER_SECOND != seconds {
                 seconds = now / TICKS_PER_SECOND;
+                if trim.is_some_and(|at| seconds >= at) {
+                    trim = None;
+                    release_startup_memory();
+                }
                 self.balance();
             }
             if capture.is_none() && Instant::now() >= retry {
