@@ -1,5 +1,7 @@
 //! DXGI desktop duplication.
 
+use std::time::Duration;
+
 use windows::{
     Win32::Graphics::{
         Direct3D11::{ID3D11Device, ID3D11Texture2D},
@@ -60,12 +62,14 @@ impl Duplication {
         })
     }
 
-    /// Fills surface `index` if the desktop changed. Never waits.
-    pub fn grab(&mut self, index: usize) -> Result<Grab, Error> {
+    /// Fills surface `index` if the desktop changed, or as soon as it does
+    /// within `wait`. A waiting thread costs nothing.
+    pub fn grab(&mut self, index: usize, wait: Duration) -> Result<Grab, Error> {
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource: Option<IDXGIResource> = None;
+        let wait = wait.as_millis() as u32;
         // SAFETY: both out pointers are valid.
-        match unsafe { self.duplication.AcquireNextFrame(0, &mut info, &mut resource) } {
+        match unsafe { self.duplication.AcquireNextFrame(wait, &mut info, &mut resource) } {
             Ok(()) => {}
             Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(Grab::Unchanged),
             Err(e) => return Err(e.into()),
