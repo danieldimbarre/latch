@@ -5,6 +5,7 @@
 
 mod app;
 mod audio;
+mod bench;
 mod chrome;
 mod client;
 mod folder;

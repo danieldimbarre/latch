@@ -6,14 +6,16 @@ use std::path::PathBuf;
 
 use eframe::egui::{self, CursorIcon, Key, Sense, Ui, WidgetInfo, pos2, vec2};
 use latch_core::{
-    config::{BufferMode, Codec, Config, Quality, RecordWhen},
+    config::{BufferMode, Codec, Config, EncoderPath, Quality, RecordWhen},
     hotkey::Hotkey,
     ipc::{Request, State},
 };
 
 use crate::{
     app::{App, Folder, Link},
-    audio, length,
+    audio,
+    bench::{self, Bench},
+    length,
     motion::{QUICK, follow_bool},
     theme::{DIM, TEXT, WARN, strong, text},
     widgets::{
@@ -75,6 +77,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         Page::Replay => replay(app, ui, &state),
         Page::Video => video(app, ui, &state),
         Page::Audio => audio::show(app, ui, &state),
+        Page::General if app.bench.is_some() => bench::show(app, ui, &state),
         Page::General => general(app, ui, &state),
     }
     end_page(ui);
@@ -89,7 +92,7 @@ pub fn clock(seconds: u32) -> String {
 }
 
 /// With the decimal comma of Portuguese, and only if there is something after it.
-fn size(mb: f64) -> String {
+pub fn size(mb: f64) -> String {
     let gb = mb / 1024.0;
     if gb < 0.995 {
         format!("{mb:.0} MB")
@@ -352,6 +355,7 @@ fn video(app: &mut App, ui: &mut Ui, state: &State) {
     let monitor_waits = of_video(|to, from| to.capture.monitor.clone_from(&from.capture.monitor));
     let cursor_waits = of_video(|to, from| to.capture.cursor = from.capture.cursor);
     let codec_waits = of_video(|to, from| to.video.codec = from.video.codec);
+    let path_waits = of_video(|to, from| to.video.encoder = from.video.encoder);
     let ten_waits = of_video(|to, from| to.video.ten_bit = from.video.ten_bit);
     let skip_waits = of_video(|to, from| to.capture.skip_static = from.capture.skip_static);
 
@@ -401,7 +405,7 @@ fn video(app: &mut App, ui: &mut Ui, state: &State) {
         }
     });
     Row::new("Mostrar o cursor", "").waits(cursor_waits).toggle(ui, &mut capture.cursor);
-    fold(ui, "Codec, cor de 10 bits e quadros repetidos", |ui| {
+    fold(ui, "Codec, acesso à placa, cor de 10 bits", |ui| {
         let hint = match video.codec {
             Codec::Av1 => "A melhor imagem por megabyte.",
             Codec::Hevc => "Quase igual ao AV1, com arquivos maiores.",
@@ -412,6 +416,14 @@ fn video(app: &mut App, ui: &mut Ui, state: &State) {
             // An empty list means that the daemon could not find out.
             let possible = |c| state.codecs.is_empty() || state.codecs.contains(&c);
             segments(ui, &mut video.codec, &options, possible);
+        });
+        let hint = match video.encoder {
+            EncoderPath::Auto => "O caminho mais leve, feito pelo fabricante.",
+            EncoderPath::Windows => "Para quando o caminho direto falha. Arquivos maiores.",
+        };
+        Row::new("Acesso à placa", hint).waits(path_waits).show(ui, |ui| {
+            let options = [(EncoderPath::Auto, "Direto"), (EncoderPath::Windows, "Windows")];
+            segments(ui, &mut video.encoder, &options, |_| true);
         });
         let ten = video.codec != Codec::H264;
         video.ten_bit &= ten;
@@ -440,6 +452,13 @@ fn general(app: &mut App, ui: &mut Ui, state: &State) {
     ];
     tiles(ui, &mut behaviour.record, &options);
     ui.add_space(20.0);
+    let hint = "Testa a placa e o disco e sugere o melhor codec e onde guardar.";
+    Row::new("Configurar para este PC", hint).show(ui, |ui| {
+        if button(ui, Kind::Normal, "Testar este PC").clicked() {
+            app.bench = Some(Bench::start(ui.ctx(), &app.draft, state));
+        }
+    });
+    let behaviour = &mut app.draft.behaviour;
     Row::new("Iniciar com o Windows", "Só o ícone na bandeja, sem abrir janela.")
         .toggle(ui, &mut behaviour.autostart);
     Row::new("Som ao salvar", "").toggle(ui, &mut app.draft.save.sound);

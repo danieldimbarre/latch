@@ -1483,8 +1483,10 @@ name = "latch-settings"
 version = "0.1.0"
 dependencies = [
  "eframe",
+ "latch-bench",
  "latch-core",
  "raw-window-handle",
+ "toml",
  "windows 0.101.0",
  "winresource",
 ]

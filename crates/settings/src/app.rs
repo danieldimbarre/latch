@@ -16,6 +16,7 @@ use latch_core::{
 };
 
 use crate::{
+    bench::Bench,
     chrome,
     client::{Client, Event},
     folder,
@@ -65,6 +66,8 @@ pub struct App {
     /// When "Encerrar" was clicked for the first time.
     pub quit_asked: Option<Instant>,
     pub picking: Option<(Folder, Receiver<PathBuf>)>,
+    /// The test of this PC, or what it found.
+    pub bench: Option<Bench>,
     message: Option<String>,
     applying: bool,
     asked: Instant,
@@ -84,6 +87,7 @@ impl App {
             track: None,
             quit_asked: None,
             picking: None,
+            bench: None,
             message: None,
             applying: false,
             asked: Instant::now(),
@@ -93,6 +97,17 @@ impl App {
 
     pub fn send(&self, request: Request) {
         self.client.send(request);
+    }
+
+    /// Uses `config` at once, also if that starts a new recording.
+    pub fn apply(&mut self, config: Config) {
+        self.applying = true;
+        self.message = None;
+        self.client.send(Request::SetConfig(Box::new(config)));
+    }
+
+    pub fn applying(&self) -> bool {
+        self.applying
     }
 
     pub fn pick(&mut self, ctx: &Context, target: Folder) {
@@ -258,9 +273,7 @@ impl App {
                 ui.scope_builder(place, |ui| {
                     ui.add_enabled_ui(!self.applying, |ui| {
                         if button(ui, Kind::Primary, "Aplicar").clicked() {
-                            self.applying = true;
-                            self.message = None;
-                            self.client.send(Request::SetConfig(Box::new(self.draft.clone())));
+                            self.apply(self.draft.clone());
                         }
                         if button(ui, Kind::Normal, "Descartar").clicked() {
                             self.draft = (*config).clone();

@@ -16,8 +16,10 @@ eframe = { version = "=0.38.1", default-features = false, features = [
     "default_fonts",
     "glow",
 ] }
+latch-bench.workspace = true
 latch-core.workspace = true
 raw-window-handle = "0.6"
+toml.workspace = true
 windows = { workspace = true, features = [
     "Win32_Graphics_Dwm",
     "Win32_System_Com",
