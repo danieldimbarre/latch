@@ -1,8 +1,8 @@
 //! The page with the tracks. A track is one line until it is opened.
 
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, CursorIcon, Id, Rect, Sense, Shape, Stroke, StrokeKind,
-    Ui, WidgetInfo, pos2, vec2,
+    self, Color32, CornerRadius, CursorIcon, Id, Rect, Sense, Shape, Stroke, StrokeKind, Ui,
+    WidgetInfo, pos2, vec2,
 };
 use latch_core::{
     config::{Config, Source, Track},
@@ -15,7 +15,7 @@ use crate::{
     pages::waits,
     theme::{self, BAND, BRIGHT, DIM, RADIUS, TEXT, WARN, text},
     widgets::{
-        HEIGHT, Kind, Look, Moved, Row, Slider, beside, button, button_width, chevron, detail,
+        HEIGHT, Kind, Look, Moved, Row, Slider, beside, button, button_width, chevron, detail, fit,
         fold, half, headline, input, line, link, list, meter, note, segments, slider, switch,
         typed, unroll, waiting_dot,
     },
@@ -183,9 +183,11 @@ fn track(
     let painter = ui.painter().with_clip_rect(words.intersect(ui.clip_rect()));
     let color = DIM.lerp_to_gamma(TEXT, strength);
     let at = pos2(words.left(), upper);
-    painter.text(at, Align2::LEFT_CENTER, &track.name, text(17.0), color);
+    let name = fit(ui, &track.name, text(17.0), color, words.width());
+    painter.galley(at - vec2(0.0, name.size().y / 2.0), name, color);
     let source = describe(&track.source, state);
-    painter.text(pos2(words.left(), lower), Align2::LEFT_CENTER, source, text(14.0), DIM);
+    let source = fit(ui, &source, text(14.0), DIM, words.width());
+    painter.galley(pos2(words.left(), lower - source.size().y / 2.0), source, DIM);
     let center = pos2(rect.right() - 6.0, rect.center().y);
     chevron(ui, center, turn, DIM.lerp_to_gamma(TEXT, near));
     if arrow.has_focus() {

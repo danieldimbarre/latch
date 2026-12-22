@@ -73,7 +73,7 @@ fn write(ui: &Ui, at: Pos2, align: Align2, words: &str, font: FontId, color: Col
 
 /// `words` in one line, with the middle left out if they are too long. The
 /// ends of a path say the most.
-fn fit(ui: &Ui, words: &str, font: FontId, color: Color32, width: f32) -> Arc<Galley> {
+pub fn fit(ui: &Ui, words: &str, font: FontId, color: Color32, width: f32) -> Arc<Galley> {
     let lay = |words: String| ui.painter().layout_no_wrap(words, font.clone(), color);
     let whole = lay(words.into());
     if whole.size().x <= width {
