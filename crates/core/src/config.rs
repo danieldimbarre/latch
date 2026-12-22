@@ -313,6 +313,20 @@ impl Config {
         self
     }
 
+    /// Whether switching to `new` starts a new recording with an empty buffer.
+    pub fn restarts_recording(&self, new: &Self) -> bool {
+        let folder = |c: &Self| {
+            if c.buffer.dir.as_os_str().is_empty() {
+                c.save.dir.clone()
+            } else {
+                c.buffer.dir.clone()
+            }
+        };
+        (&self.capture, &self.video, &self.buffer, &self.audio)
+            != (&new.capture, &new.video, &new.buffer, &new.audio)
+            || folder(self) != folder(new)
+    }
+
     pub fn limits(&self) -> Limits {
         Limits { seconds: self.buffer.seconds, max_bytes: (self.buffer.max_mb as u64) << 20 }
     }

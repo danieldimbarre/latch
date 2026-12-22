@@ -1,0 +1,30 @@
+[package]
+name = "latch-settings"
+description = "Settings window of Latch"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+publish.workspace = true
+# Both programs carry the same icon and manifest.
+build = "../daemon/build.rs"
+
+[dependencies]
+# OpenGL starts faster and needs less memory than wgpu.
+eframe = { version = "=0.38.1", default-features = false, features = [
+    "accesskit",
+    "clipboard",
+    "default_fonts",
+    "glow",
+] }
+latch-core.workspace = true
+windows = { workspace = true, features = [
+    "Win32_System_Com",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+] }
+
+[build-dependencies]
+winresource = "0.1.34"
+
+[lints]
+workspace = true

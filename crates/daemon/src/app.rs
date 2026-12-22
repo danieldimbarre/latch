@@ -529,9 +529,7 @@ impl App {
         config.store(&self.path).map_err(|e| format!("não foi possível salvar: {e}"))?;
         let old = std::mem::replace(&mut self.config, config);
         let new = &self.config;
-        let restart = (&old.capture, &old.video, &old.buffer, &old.audio)
-            != (&new.capture, &new.video, &new.buffer, &new.audio)
-            || buffer_folder(&old) != buffer_folder(new);
+        let restart = old.restarts_recording(new);
         if old.behaviour.autostart != new.behaviour.autostart
             && let Err(e) = autostart::set(new.behaviour.autostart)
         {
