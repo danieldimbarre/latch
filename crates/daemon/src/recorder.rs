@@ -192,6 +192,15 @@ impl Recorder {
         self.video = Some(spawn("video", move || VideoThread::run(&shared, &config, &stop)));
     }
 
+    /// Takes over settings that do not need a new recording.
+    pub fn adjust(&mut self, config: &Config) {
+        self.config = config.clone();
+        if let Some(engine) = &mut self.audio {
+            engine.adjust(&config.audio.tracks);
+            *self.shared.audio.lock().unwrap() = engine.formats().to_vec();
+        }
+    }
+
     /// Stops recording and frees the GPU. What was recorded can still be saved.
     pub fn stop(&mut self) {
         self.stop.store(true, Relaxed);

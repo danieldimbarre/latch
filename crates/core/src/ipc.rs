@@ -91,7 +91,7 @@ pub struct Status {
     /// Disk writes of the buffer since the start.
     pub written_mb: u32,
     pub last_clip: Option<String>,
-    /// Peak of each configured track, 0..=1.
+    /// Peak of each configured track, 0..=1. Empty while nothing is recorded.
     pub levels: Vec<f32>,
 }
 

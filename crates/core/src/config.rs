@@ -314,6 +314,7 @@ impl Config {
     }
 
     /// Whether switching to `new` starts a new recording with an empty buffer.
+    /// Names and volumes of tracks can change while recording.
     pub fn restarts_recording(&self, new: &Self) -> bool {
         let folder = |c: &Self| {
             if c.buffer.dir.as_os_str().is_empty() {
@@ -322,9 +323,47 @@ impl Config {
                 c.buffer.dir.clone()
             }
         };
-        (&self.capture, &self.video, &self.buffer, &self.audio)
-            != (&new.capture, &new.video, &new.buffer, &new.audio)
+        let recorded = |c: &Self| {
+            c.audio
+                .tracks
+                .iter()
+                .filter(|t| t.enabled)
+                .map(|t| t.source.clone())
+                .collect::<Vec<_>>()
+        };
+        (&self.capture, &self.video, &self.buffer, self.audio.bitrate_kbps)
+            != (&new.capture, &new.video, &new.buffer, new.audio.bitrate_kbps)
+            || recorded(self) != recorded(new)
             || folder(self) != folder(new)
+    }
+
+    /// What of `new` can be used without a new recording. The rest stays as it
+    /// is, so that nobody loses a buffer by switching a sound off.
+    pub fn harmless(&self, new: &Self) -> Self {
+        let mut config = self.clone();
+        (config.hotkeys, config.behaviour) = (new.hotkeys.clone(), new.behaviour.clone());
+        (config.save.game_folders, config.save.sound) = (new.save.game_folders, new.save.sound);
+        for part in [
+            |to: &mut Self, from: &Self| to.save.dir.clone_from(&from.save.dir),
+            |to: &mut Self, from: &Self| to.audio.tracks.clone_from(&from.audio.tracks),
+        ] {
+            let mut more = config.clone();
+            part(&mut more, new);
+            if !self.restarts_recording(&more) {
+                config = more;
+            }
+        }
+        // A new track or source waits, but volumes do not have to wait with it.
+        if config.audio.tracks != new.audio.tracks
+            && config.audio.tracks.len() == new.audio.tracks.len()
+        {
+            for (to, from) in config.audio.tracks.iter_mut().zip(&new.audio.tracks) {
+                if to.source == from.source {
+                    (to.gain, to.name) = (from.gain, from.name.clone());
+                }
+            }
+        }
+        config
     }
 
     pub fn limits(&self) -> Limits {
@@ -395,6 +434,37 @@ mod tests {
             (config.capture.fps, config.audio.bitrate_kbps, config.buffer.seconds),
             (240, 192, 10)
         );
+    }
+
+    #[test]
+    fn only_what_needs_it_restarts_the_recording() {
+        let old = Config::default();
+        let mut new = old.clone();
+        new.audio.tracks[1].gain = 0.5;
+        new.audio.tracks[2].name = "Amigos".into();
+        new.save.sound = false;
+        new.hotkeys.save = "Alt+X".into();
+        assert!(!old.restarts_recording(&new));
+        assert_eq!(old.harmless(&new), new);
+
+        let volume = new.clone();
+        new.audio.tracks[3].enabled = false;
+        new.video.quality = Quality::Maximum;
+        assert!(old.restarts_recording(&new));
+        assert_eq!(old.harmless(&new), volume);
+    }
+
+    #[test]
+    fn the_clip_folder_waits_if_the_buffer_lies_in_it() {
+        let mut old = Config::default();
+        let moved = |old: &Config| {
+            let mut new = old.clone();
+            new.save.dir = "D:\\Clips".into();
+            new
+        };
+        assert_eq!(old.harmless(&moved(&old)), old);
+        old.buffer.dir = "C:\\Buffer".into();
+        assert_eq!(old.harmless(&moved(&old)), moved(&old));
     }
 
     #[test]

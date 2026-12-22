@@ -49,8 +49,17 @@ pub type Sink = Box<dyn FnMut(usize, i64, &[u8]) + Send>;
 pub struct Engine {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
-    levels: Arc<[AtomicU32]>,
+    live: Arc<[Live]>,
+    /// Which configured tracks are recorded.
+    enabled: Vec<bool>,
     formats: Vec<AudioFormat>,
+}
+
+/// What the owner and the audio thread share about a recorded track.
+struct Live {
+    /// Loudest sample since the owner last asked.
+    peak: AtomicU32,
+    gain: AtomicU32,
 }
 
 impl Engine {
@@ -61,11 +70,15 @@ impl Engine {
         epoch: Epoch,
         sink: Sink,
     ) -> Result<Self, Error> {
+        let enabled = tracks.iter().map(|t| t.enabled).collect();
         let tracks: Vec<_> = tracks.iter().filter(|t| t.enabled).cloned().collect();
-        let levels: Arc<[AtomicU32]> = tracks.iter().map(|_| AtomicU32::new(0)).collect();
+        let live: Arc<[Live]> = tracks
+            .iter()
+            .map(|t| Live { peak: AtomicU32::new(0), gain: AtomicU32::new(t.gain.to_bits()) })
+            .collect();
         let stop = Arc::new(AtomicBool::new(false));
         let (ready, started) = std::sync::mpsc::channel();
-        let (flag, meters) = (stop.clone(), levels.clone());
+        let (flag, shared) = (stop.clone(), live.clone());
         let thread = std::thread::Builder::new()
             .name("audio".into())
             .stack_size(256 << 10)
@@ -78,7 +91,7 @@ impl Engine {
                         Ok(mut worker) => {
                             let formats = worker.formats();
                             let _ = ready.send(Ok(formats));
-                            worker.run(&flag, &meters);
+                            worker.run(&flag, &shared);
                         }
                         Err(e) => {
                             let _ = ready.send(Err(e));
@@ -89,7 +102,7 @@ impl Engine {
             })
             .map_err(|e| Error(windows::core::Error::from(e)))?;
         let formats = started.recv().map_err(|_| Error(windows::core::Error::empty()))??;
-        Ok(Self { stop, thread: Some(thread), levels, formats })
+        Ok(Self { stop, thread: Some(thread), live, enabled, formats })
     }
 
     /// Formats of the tracks, in the order of their numbers.
@@ -97,9 +110,23 @@ impl Engine {
         &self.formats
     }
 
-    /// Loudest sample of every track since the last call, 0..=1.
+    /// Takes over new names and volumes while recording. The enabled tracks and
+    /// their sources have to be the same as at the start.
+    pub fn adjust(&mut self, tracks: &[config::Track]) {
+        self.enabled = tracks.iter().map(|t| t.enabled).collect();
+        let recorded = tracks.iter().filter(|t| t.enabled);
+        for ((track, live), format) in recorded.zip(self.live.iter()).zip(&mut self.formats) {
+            live.gain.store(track.gain.to_bits(), Relaxed);
+            format.name.clone_from(&track.name);
+        }
+    }
+
+    /// Loudest sample of every configured track since the last call, 0..=1.
+    /// Tracks that are switched off stay at zero.
     pub fn levels(&self) -> Vec<f32> {
-        self.levels.iter().map(|l| f32::from_bits(l.swap(0, Relaxed))).collect()
+        let mut live = self.live.iter();
+        let mut peak = || live.next().map_or(0.0, |l| f32::from_bits(l.peak.swap(0, Relaxed)));
+        self.enabled.iter().map(|on| if *on { peak() } else { 0.0 }).collect()
     }
 }
 
@@ -179,7 +206,7 @@ impl Worker {
         self.tracks.iter().map(format).collect()
     }
 
-    unsafe fn run(&mut self, stop: &AtomicBool, levels: &[AtomicU32]) {
+    unsafe fn run(&mut self, stop: &AtomicBool, live: &[Live]) {
         // Tells the scheduler that this is audio work. Optional.
         let mut task = 0;
         let class = AvSetMmThreadCharacteristicsW(w!("Audio"), &mut task);
@@ -200,7 +227,7 @@ impl Worker {
                 scanned = Some(Instant::now());
             }
             self.read();
-            self.encode(levels);
+            self.encode(live);
             if armed {
                 WaitForSingleObject(timer, INFINITE);
             } else {
@@ -269,7 +296,10 @@ impl Worker {
         }
     }
 
-    fn encode(&mut self, levels: &[AtomicU32]) {
+    fn encode(&mut self, live: &[Live]) {
+        for (track, live) in self.tracks.iter_mut().zip(live) {
+            track.config.gain = f32::from_bits(live.gain.load(Relaxed));
+        }
         let ready = self.epoch.sample(counter()) - MARGIN;
         while (self.next + 1) * BLOCK as i64 <= ready {
             // The sum has to be complete before the mix track is encoded.
@@ -297,7 +327,7 @@ impl Worker {
                     peak = peak.max(value.abs());
                     *to = (value * 32767.0) as i16;
                 }
-                levels[i].fetch_max(peak.min(1.0).to_bits(), Relaxed);
+                live[i].peak.fetch_max(peak.min(1.0).to_bits(), Relaxed);
                 track.silent = if peak == 0.0 { track.silent + 1 } else { 0 };
                 if track.silent > SETTLED {
                     (self.sink)(i, at, &aac::SILENCE);

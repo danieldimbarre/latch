@@ -538,6 +538,8 @@ impl App {
         if restart {
             self.recorder.stop();
             self.recorder = Recorder::new(&self.config, &buffer_folder(&self.config));
+        } else {
+            self.recorder.adjust(&self.config);
         }
         if old.hotkeys != self.config.hotkeys {
             self.bind_hotkeys();
