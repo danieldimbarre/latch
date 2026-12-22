@@ -262,8 +262,10 @@ impl Worker {
                     }
                 }
                 Source::App { app } => {
-                    if missing && processes {
+                    if track.process.is_none() && processes {
                         track.process = Process::find(app);
+                    }
+                    if missing {
                         track.stream =
                             track.process.as_ref().and_then(|p| Stream::process(p.pid, false).ok());
                     }
