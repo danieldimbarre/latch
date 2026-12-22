@@ -45,6 +45,7 @@ A conclusão guiou o resto: otimizar o código em Rust não muda nada. Só ajuda
 | GOP de 3 a 6 s em vez de 2 s | No máximo 1,5 % de tamanho, com 0,06 a 0,14 a menos de VMAF. O clipe perderia precisão no corte |
 | `StrictGOP` | Bytes idênticos |
 | Prioridade de GPU menor para a captura (-2 e -7) | Mesmo FPS no jogo e mesmos quadros capturados com a placa a 100 % |
+| Pedir o quadro em fatias de 1 ou 4 ms, ou com prioridade de GPU 7 | Com a placa a 100 %, a mesma perda que uma espera única (2 a 5 % dos quadros). As imagens não chegam à captura, por mais que se pergunte |
 | Prealocar o arquivo inteiro do buffer | Mesma velocidade que reservar em passos, ocupando o espaço desde o início |
 | `target-cpu=native` | Só afeta o 1 % que é código do Latch e impediria o programa de rodar em outros PCs |
 | Ajustes extras de QP por tipo de quadro | Pior qualidade pelo mesmo tamanho |
@@ -97,8 +98,22 @@ Um jogo sintético que ocupa a GPU inteira, com o Latch gravando em 1440p60:
 | Quadro mais lento em 99 % | 6,12 ms | 6,32 ms |
 | Quadro mais lento em 99,9 % | 6,39 ms | 6,79 ms |
 
+### Cena pesada
+
+O gravador inteiro na qualidade máxima, em modo misto com 64 MB de memória, ao lado de um jogo sintético a 450 qps que quase não comprime (177 Mbps):
+
+| | |
+|---|---|
+| FPS do jogo | 462 sem o Latch, 448 com ele |
+| CPU | 12 % de um núcleo |
+| Clipe de 30 s e 663 MB | Salvo em 0,9 s |
+| Quadros gravados | 95 % dos 60 por segundo |
+
+O codificador e o disco acompanharam sem atraso. Os quadros que faltam são imagens que o Windows não entregou à captura enquanto a placa estava saturada.
+
 ## Limites conhecidos
 
+- Com a GPU a 100 %, a Desktop Duplication deixa de entregar de 2 a 5 % dos quadros. Limitar o FPS do jogo evita isso: com a placa a 60 %, faltou no máximo 1 quadro em 360.
 - O teste do PC repete a perda do jogo com cerca de 1 ponto percentual de variação. Por isso a janela só mostra valores inteiros.
 - O bitrate não tem teto. A qualidade é fixa e o tamanho varia com a cena. O limite do buffer em megabytes evita surpresas, encurtando o replay.
 - Pular quadros gera um arquivo de taxa variável. Alguns editores não lidam bem com isso, e a opção pode ser desligada.
