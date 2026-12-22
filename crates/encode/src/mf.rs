@@ -126,12 +126,12 @@ unsafe fn video_type(settings: &Settings, subtype: &GUID) -> windows::core::Resu
     Ok(kind)
 }
 
-/// The largest quantiser that the driver knows, if it tells.
-unsafe fn highest_quantiser(api: &ICodecAPI) -> Option<u64> {
+/// The largest quantiser that the driver takes for the property `id`, if it
+/// tells.
+unsafe fn highest_quantiser(api: &ICodecAPI, id: &GUID) -> Option<u64> {
     let (mut low, mut high, mut step) = Default::default();
-    let id = &CODECAPI_AVEncVideoEncodeFrameTypeQP;
     api.GetParameterRange(id, &mut low, &mut high, &mut step).ok()?;
-    // I, P and B pictures have 16 bits each and the same range.
+    // Every kind of picture has 16 bits and the same range.
     let highest = u64::try_from(&high).ok()? & 0xffff;
     (highest > 0).then_some(highest)
 }
@@ -209,15 +209,24 @@ impl MfEncoder {
         let input = if settings.ten_bit { MFVideoFormat_P010 } else { MFVideoFormat_NV12 };
         transform.SetInputType(0, &video_type(settings, &input)?, 0)?;
 
-        // One quantiser each for I, P and B pictures. AV1 has 255 steps, which
-        // some drivers divide by four.
+        // AV1 has 255 steps, which some drivers divide by four.
         let quantiser = settings.quantiser as u64;
         let scale = if settings.codec == VideoCodec::Av1 { 255 } else { 51 };
-        let steps = api.as_ref().and_then(|api| highest_quantiser(api)).unwrap_or(scale);
-        let value = |q: u64| (q.min(scale) * steps + scale / 2) / scale;
         let raised = if scale == 255 { quantiser * 6 / 5 } else { quantiser + 2 };
-        let each = value(quantiser) | value(quantiser) << 16 | value(raised) << 32;
-        let exact = tune(&CODECAPI_AVEncVideoEncodeQP, VARIANT::from(each));
+        // Two properties hold one quantiser for each kind of picture. The first
+        // has one more for everything else, and some drivers only read that.
+        let (i, p, b) = (quantiser, quantiser, raised);
+        let [all, kinds] = [
+            (&CODECAPI_AVEncVideoEncodeQP, vec![quantiser, i, p, b]),
+            (&CODECAPI_AVEncVideoEncodeFrameTypeQP, vec![i, p, b]),
+        ]
+        .map(|(id, values)| {
+            let steps = api.as_ref().and_then(|api| highest_quantiser(api, id)).unwrap_or(scale);
+            let step = |q: u64| (q.min(scale) * steps + scale / 2) / scale;
+            let packed = values.into_iter().rev().fold(0, |packed, q| packed << 16 | step(q));
+            tune(id, VARIANT::from(packed))
+        });
+        let exact = all || kinds;
         if !exact {
             let quality = 100 - (quantiser * 100 / scale).min(99) as u32;
             let _ = tune(&CODECAPI_AVEncCommonQuality, VARIANT::from(quality));
