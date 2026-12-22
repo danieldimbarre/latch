@@ -52,6 +52,8 @@ struct Shared {
     store: Option<Arc<DiskStore>>,
     epoch: Epoch,
     video: Mutex<Video>,
+    /// Why the buffer cannot be written to disk.
+    disk: Mutex<Option<String>>,
     audio: Mutex<Vec<AudioFormat>>,
     /// Number of saves that wait for the present to leave the encoder.
     waiting: AtomicU32,
@@ -138,6 +140,9 @@ impl Recorder {
             // The user wanted to spare memory, so do not put gigabytes there.
             limits.max_bytes = limits.max_bytes.min(config.buffer.ram_mb as u64 * MB);
         }
+        // What fits into memory if the disk fails later.
+        let small =
+            Limits { max_bytes: limits.max_bytes.min(config.buffer.ram_mb as u64 * MB), ..limits };
         let ring = Ring::new(limits, ram_budget(config, 0), store.is_some());
         let (jobs, queue) = mpsc::channel();
         let shared = Arc::new(Shared {
@@ -146,12 +151,13 @@ impl Recorder {
             store,
             epoch: Epoch(counter()),
             video: Default::default(),
+            disk: Default::default(),
             audio: Default::default(),
             waiting: AtomicU32::new(0),
         });
         let io = shared.store.clone().map(|store| {
             let owner = Arc::downgrade(&shared);
-            spawn("buffer", move || write_blocks(&store, &queue, &owner))
+            spawn("buffer", move || write_blocks(&*store, &queue, &owner, [limits, small]))
         });
         Self {
             shared,
@@ -174,6 +180,8 @@ impl Recorder {
             return;
         }
         self.shared.ring.lock().unwrap().clear();
+        // The monitor may have another size than last time.
+        self.shared.video.lock().unwrap().format = None;
         self.stop = Default::default();
         let sink = {
             let shared = self.shared.clone();
@@ -182,8 +190,6 @@ impl Recorder {
                 shared.push(Packet { track, key: true, dts, composition_offset: 0, data });
             })
         };
-        // The monitor may have another size than last time.
-        self.shared.video.lock().unwrap().format = None;
         let audio = &self.config.audio;
         match Engine::start(&audio.tracks, audio.bitrate_kbps, self.shared.epoch, sink) {
             Ok(engine) => {
@@ -220,7 +226,7 @@ impl Recorder {
         let video = self.shared.video.lock().unwrap();
         let seconds = usage.ticks as f64 / TICKS_PER_SECOND as f64;
         Status {
-            error: video.error.clone(),
+            error: video.error.clone().or_else(|| self.shared.disk.lock().unwrap().clone()),
             encoder: video.encoder.clone(),
             seconds: seconds as u32,
             ram_mb: (usage.ram_bytes / MB) as u32,
@@ -314,30 +320,27 @@ fn save(
     Ok(path)
 }
 
-/// Moves blocks to disk until the recording is gone.
+/// Moves blocks to disk until the recording is gone. While that fails, they
+/// stay in memory and the replay gets as short as the second limit asks.
 fn write_blocks(
-    store: &DiskStore,
+    store: &dyn BlockStore,
     queue: &mpsc::Receiver<SpillJob>,
     owner: &std::sync::Weak<Shared>,
+    [limits, small]: [Limits; 2],
 ) {
     let mut failed = false;
     while let Ok(job) = queue.recv() {
         let result = job.run(store);
         // An expired block must not be kept alive by a waiting thread.
         drop(job);
-        if let Err(e) = result
-            && !failed
+        if result.is_err() != failed
             && let Some(shared) = owner.upgrade()
         {
-            failed = true;
-            // Blocks that cannot be written stay in memory. Freezing the size
-            // keeps them from piling up; the window gets shorter instead.
-            let mut ring = shared.ring.lock().unwrap();
-            let bytes = ring.usage().bytes.max(64 * MB);
-            let limits = ring.limits();
-            ring.set_limits(Limits { max_bytes: limits.max_bytes.min(bytes), ..limits });
-            drop(ring);
-            shared.fail(Some(format!("o disco do buffer falhou: {e}")));
+            failed = !failed;
+            let error = result.err().map(|e| format!("o disco do buffer falhou: {e}"));
+            log!("{}", error.as_deref().unwrap_or("o disco do buffer voltou"));
+            shared.ring.lock().unwrap().set_limits(if failed { small } else { limits });
+            *shared.disk.lock().unwrap() = error;
         }
     }
 }
@@ -495,12 +498,12 @@ impl<'a> VideoThread<'a> {
 
         let mut capture = None;
         let mut retry = Instant::now();
-        let (mut last, mut sent) = (None, i64::MIN);
-        let mut seconds = 0;
-        let mut trim = Some(self.shared.epoch.ticks(counter()) / TICKS_PER_SECOND + SETTLED);
         // When the picture was lost, and when to look for the chosen monitor.
         let mut lost = Instant::now();
         let mut search = Instant::now() + SEARCH;
+        let (mut last, mut sent) = (None, i64::MIN);
+        let mut seconds = 0;
+        let mut trim = Some(self.shared.epoch.ticks(counter()) / TICKS_PER_SECOND + SETTLED);
         while !self.stop.load(Relaxed) {
             let mut now = self.ticker.wait();
             if now / TICKS_PER_SECOND != seconds {
@@ -511,9 +514,6 @@ impl<'a> VideoThread<'a> {
                 }
                 self.balance();
             }
-            if capture.is_none() && Instant::now() >= retry {
-                let cursor = self.config.capture.cursor;
-                match target
             // The chosen monitor was off when the recording started, or came back
             // after another one had to stand in for it.
             let absent = capture.is_none() || !target.is(&self.config.capture.monitor);
@@ -525,6 +525,9 @@ impl<'a> VideoThread<'a> {
                     break;
                 }
             }
+            if capture.is_none() && Instant::now() >= retry {
+                let cursor = self.config.capture.cursor;
+                match target
                     .refresh()
                     .and_then(|()| Duplication::new(&target, size, encoder.surfaces(), cursor))
                 {
@@ -603,5 +606,77 @@ impl<'a> VideoThread<'a> {
             ring.take_jobs()
         };
         self.shared.queue(jobs);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io;
+
+    /// A disk that can be unplugged.
+    struct Disk(AtomicBool);
+
+    impl BlockStore for Disk {
+        fn write(&self, _: u32, _: &[u8]) -> io::Result<()> {
+            if self.0.load(Relaxed) { Ok(()) } else { Err(io::Error::other("unplugged")) }
+        }
+
+        fn read(&self, _: u32, _: &mut [u8]) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_failing_disk_shortens_the_replay_until_it_is_back() {
+        let limits = Limits { seconds: 600, max_bytes: 512 * MB };
+        let small = Limits { max_bytes: 32 * MB, ..limits };
+        let (jobs, queue) = mpsc::channel();
+        let shared = Arc::new(Shared {
+            ring: Mutex::new(Ring::new(limits, 0, true)),
+            jobs,
+            store: None,
+            epoch: Epoch(0),
+            video: Default::default(),
+            disk: Default::default(),
+            audio: Default::default(),
+            waiting: AtomicU32::new(0),
+        });
+        let disk = Arc::new(Disk(AtomicBool::new(false)));
+        let (owner, store) = (Arc::downgrade(&shared), disk.clone());
+        let writer =
+            spawn("buffer", move || write_blocks(&*store, &queue, &owner, [limits, small]));
+
+        let data = vec![1; MB as usize];
+        let push = |range: std::ops::Range<i64>| {
+            for n in range {
+                let dts = n * TICKS_PER_SECOND;
+                shared.push(Packet {
+                    track: 0,
+                    key: true,
+                    dts,
+                    composition_offset: 0,
+                    data: &data,
+                });
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let settled = |failed: bool| {
+            let start = Instant::now();
+            while shared.disk.lock().unwrap().is_some() != failed {
+                assert!(start.elapsed() < Duration::from_secs(5));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        push(0..20);
+        settled(true);
+        push(20..120);
+        assert!(shared.ring.lock().unwrap().usage().ram_bytes < 48 * MB);
+        disk.0.store(true, Relaxed);
+        push(120..140);
+        settled(false);
+        assert_eq!(shared.ring.lock().unwrap().limits(), limits);
+        drop(shared);
+        writer.join().unwrap();
     }
 }
