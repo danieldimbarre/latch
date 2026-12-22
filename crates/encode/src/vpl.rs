@@ -34,9 +34,10 @@ use windows::{
 
 use crate::{Encoded, Encoder, Error, Settings, Sink, vpl_sys::*};
 
-/// Frames in flight. One frame saves nothing and lets a busy GPU stall the
-/// capture loop for up to 25 ms; four keep the worst tick near 3 ms.
-const ASYNC_DEPTH: u16 = 4;
+/// Frames in flight. One frame lets a busy GPU stall the capture loop for up to
+/// 25 ms. Two are as smooth as four, with and without a game that uses the whole
+/// GPU, and take 67 MB less memory.
+const ASYNC_DEPTH: u16 = 2;
 const GOP_SECONDS: u32 = 2;
 /// How many places a frame can move between decoding and showing. The middle of
 /// three B-frames is decoded first and the others refer to it.
