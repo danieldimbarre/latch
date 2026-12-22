@@ -90,6 +90,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "latch-audio"
+version = "0.1.0"
+dependencies = [
+ "latch-core",
+ "windows",
+ "windows-core",
+]
+
+[[package]]
 name = "latch-capture"
 version = "0.1.0"
 dependencies = [
