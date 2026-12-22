@@ -1,0 +1,27 @@
+[package]
+name = "latch-bench"
+description = "Finds the best configuration for a PC by trying everything"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+latch-capture.workspace = true
+latch-core.workspace = true
+latch-encode.workspace = true
+serde.workspace = true
+toml.workspace = true
+windows = { workspace = true, features = [
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Direct3D_Fxc",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Storage_FileSystem",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
+] }
+
+[lints]
+workspace = true

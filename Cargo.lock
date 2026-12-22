@@ -1432,6 +1432,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "latch-bench"
+version = "0.1.0"
+dependencies = [
+ "latch-capture",
+ "latch-core",
+ "latch-encode",
+ "serde",
+ "toml",
+ "windows 0.101.0",
+]
+
+[[package]]
 name = "latch-capture"
 version = "0.1.0"
 dependencies = [
