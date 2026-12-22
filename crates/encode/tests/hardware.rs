@@ -6,7 +6,7 @@ use latch_core::{
     media::{Packet, TICKS_PER_SECOND, VideoCodec},
     ring::{Limits, Ring},
 };
-use latch_encode::{Settings, open};
+use latch_encode::{Backend, Settings, backends};
 use latch_mux::{Movie, header};
 use windows::Win32::{
     Foundation::HMODULE,
@@ -38,17 +38,26 @@ fn device() -> (u32, ID3D11Device, ID3D11DeviceContext) {
 }
 
 /// Encodes one frame at each of `at`, counted in frames.
-fn run(codec: VideoCodec, ten_bit: bool, quantiser: u16, at: &[i64], name: &str) {
-    let (vendor, device, context) = device();
+fn run(backend: Backend, codec: VideoCodec, ten_bit: bool, quantiser: u16, at: &[i64], name: &str) {
+    let (_, device, context) = device();
     let (width, height) = (1280u32, 720u32);
     let settings = Settings { codec, width, height, fps: FPS, ten_bit, quantiser };
-    let mut encoder = open(vendor, &device, &settings).unwrap();
+    let mut encoder = match backend.open(&device, &settings) {
+        Ok(encoder) => encoder,
+        // Drivers may leave codecs out here. The preferred backend may not.
+        Err(e) if backend == Backend::MediaFoundation => {
+            return println!("Media Foundation, {codec:?}, ten bit {ten_bit}: {e}");
+        }
+        Err(e) => panic!("{backend:?}, {codec:?}: {e}"),
+    };
     println!("{}", encoder.describe());
 
     let mut ring = Ring::new(Limits { seconds: 60, max_bytes: u64::MAX }, 0, false);
     let mut times = Vec::new();
     let mut keys = Vec::new();
+    let mut sizes = Vec::new();
     let mut store = |e: latch_encode::Encoded<'_>| {
+        sizes.push(e.data.len());
         times.push((e.dts, e.dts + e.composition_offset as i64));
         if e.key {
             keys.push(e.dts + e.composition_offset as i64);
@@ -95,6 +104,9 @@ fn run(codec: VideoCodec, ten_bit: bool, quantiser: u16, at: &[i64], name: &str)
     shown.sort_unstable();
     assert!(shown.iter().zip(at).all(|(t, at)| *t == at * FRAME), "{:?}", &shown[..8]);
 
+    let bytes: usize = sizes.iter().sum();
+    println!("    {} bytes per frame", bytes / sizes.len());
+
     let snapshot = ring.snapshot(ring.last_video_dts(), 60).unwrap();
     let format = encoder.format().unwrap();
     let movie = Movie { video: format, audio: &[], frame_ticks: FRAME, created: 0, title: "Test" };
@@ -106,22 +118,32 @@ fn run(codec: VideoCodec, ten_bit: bool, quantiser: u16, at: &[i64], name: &str)
         })
         .unwrap();
     if let Some(folder) = std::env::var_os("LATCH_KEEP") {
-        let name = format!("{codec:?}{}{name}.mp4", if ten_bit { "10" } else { "" });
+        let name = format!("{backend:?}-{codec:?}{}{name}.mp4", if ten_bit { "10" } else { "" });
         std::fs::write(std::path::Path::new(&folder).join(name), file).unwrap();
+    }
+}
+
+fn every_codec(backend: Backend) {
+    let steady: Vec<_> = (0..300).collect();
+    // One second of motion, eight with a frame every half second, one of motion.
+    let quiet: Vec<_> = (0..60).chain((60..540).step_by(30)).chain(540..600).collect();
+    for (at, name) in [(&steady, ""), (&quiet, "-quiet")] {
+        run(backend, VideoCodec::Av1, false, 80, at, name);
+        run(backend, VideoCodec::Av1, true, 80, at, name);
+        run(backend, VideoCodec::Hevc, false, 25, at, name);
+        run(backend, VideoCodec::Hevc, true, 25, at, name);
+        run(backend, VideoCodec::H264, false, 25, at, name);
     }
 }
 
 #[test]
 #[ignore = "needs a supported GPU"]
-fn every_codec_produces_a_playable_clip() {
-    let steady: Vec<_> = (0..300).collect();
-    // One second of motion, eight with a frame every half second, one of motion.
-    let quiet: Vec<_> = (0..60).chain((60..540).step_by(30)).chain(540..600).collect();
-    for (at, name) in [(&steady, ""), (&quiet, "-quiet")] {
-        run(VideoCodec::Av1, false, 80, at, name);
-        run(VideoCodec::Av1, true, 80, at, name);
-        run(VideoCodec::Hevc, false, 25, at, name);
-        run(VideoCodec::Hevc, true, 25, at, name);
-        run(VideoCodec::H264, false, 25, at, name);
-    }
+fn the_preferred_backend_produces_playable_clips() {
+    every_codec(backends(device().0)[0]);
+}
+
+#[test]
+#[ignore = "needs a supported GPU"]
+fn the_generic_backend_produces_playable_clips() {
+    every_codec(Backend::MediaFoundation);
 }

@@ -3,9 +3,11 @@
 //! An encoder owns its input textures. The capture side renders straight into
 //! them, so a frame is written once and never copied on its way to the encoder.
 //!
-//! Intel is implemented through the VPL runtime that ships with the driver.
-//! NVENC, AMF or D3D12 only need another [`Encoder`] and an arm in [`open`].
+//! Intel and NVIDIA are driven through the runtimes that ship with their
+//! drivers, everything else through Media Foundation. A new backend only needs
+//! another [`Encoder`] and a place in [`backends`].
 
+mod mf;
 mod nvenc;
 mod nvenc_sys;
 mod packager;
@@ -39,8 +41,6 @@ pub struct Settings {
 
 #[derive(Debug)]
 pub enum Error {
-    /// No backend exists for this GPU vendor.
-    UnsupportedGpu(u32),
     /// The driver is installed without its encoder runtime.
     RuntimeMissing(String),
     /// The driver rejected these settings.
@@ -56,9 +56,6 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::UnsupportedGpu(vendor) => {
-                write!(f, "no encoder backend for GPU vendor {vendor:#06x}")
-            }
             Self::RuntimeMissing(why) => write!(f, "encoder runtime not found: {why}"),
             Self::Rejected { call, status } => write!(f, "{call} failed with status {status}"),
             Self::DeviceLost => write!(f, "the GPU was reset"),
@@ -109,17 +106,57 @@ pub trait Encoder {
     fn describe(&self) -> String;
 }
 
+/// A way to reach the encoder of a GPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Backend {
+    /// Intel VPL.
+    Vpl,
+    /// NVIDIA NVENC.
+    Nvenc,
+    /// What the driver registers with Windows. Works on every vendor.
+    MediaFoundation,
+}
+
+impl Backend {
+    pub fn open(
+        self,
+        device: &ID3D11Device,
+        settings: &Settings,
+    ) -> Result<Box<dyn Encoder>, Error> {
+        Ok(match self {
+            Self::Vpl => Box::new(vpl::VplEncoder::new(device, settings)?),
+            Self::Nvenc => Box::new(nvenc::NvencEncoder::new(device, settings)?),
+            Self::MediaFoundation => Box::new(mf::MfEncoder::new(device, settings)?),
+        })
+    }
+}
+
+/// Backends to try on a GPU, best first.
+pub fn backends(vendor: u32) -> &'static [Backend] {
+    match vendor {
+        VENDOR_INTEL => &[Backend::Vpl, Backend::MediaFoundation],
+        VENDOR_NVIDIA => &[Backend::Nvenc, Backend::MediaFoundation],
+        _ => &[Backend::MediaFoundation],
+    }
+}
+
 /// Opens the best encoder for the GPU that owns `device`.
 pub fn open(
     vendor: u32,
     device: &ID3D11Device,
     settings: &Settings,
 ) -> Result<Box<dyn Encoder>, Error> {
-    match vendor {
-        VENDOR_INTEL => Ok(Box::new(vpl::VplEncoder::new(device, settings)?)),
-        VENDOR_NVIDIA => Ok(Box::new(nvenc::NvencEncoder::new(device, settings)?)),
-        other => Err(Error::UnsupportedGpu(other)),
+    let mut first = None;
+    for backend in backends(vendor) {
+        match backend.open(device, settings) {
+            Ok(encoder) => return Ok(encoder),
+            // Another backend cannot help a GPU that is gone.
+            Err(Error::DeviceLost) => return Err(Error::DeviceLost),
+            // The preferred backend knows best what is wrong.
+            Err(e) => first = first.or(Some(e)),
+        }
     }
+    Err(first.expect("every GPU has a backend"))
 }
 
 /// Textures that the capture side renders into and the encoder reads.
