@@ -24,6 +24,7 @@ use windows::{
             RemoteDesktop::{NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification},
             SystemServices::GUID_CONSOLE_DISPLAY_STATE,
         },
+            Threading::GetCurrentThreadId,
         UI::{
             Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent},
             Input::KeyboardAndMouse::{
@@ -88,6 +89,12 @@ fn emit(event: Event) {
 }
 
 unsafe extern "system" fn procedure(
+    // Power broadcasts and changes of the active window arrive inside of
+    // `GetMessageW`, which would keep waiting for a message that was posted.
+    // SAFETY: posts to the calling thread.
+    let _ = unsafe {
+        PostThreadMessageW(GetCurrentThreadId(), WM_NULL, WPARAM::default(), LPARAM::default())
+    };
     window: HWND,
     message: u32,
     wparam: WPARAM,
