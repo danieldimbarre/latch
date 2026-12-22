@@ -109,3 +109,12 @@ pub fn open(
         other => Err(Error::UnsupportedGpu(other)),
     }
 }
+
+/// Whether the GPU can encode `codec`.
+pub fn supports(vendor: u32, device: &ID3D11Device, codec: VideoCodec) -> bool {
+    // The smallest session that every driver accepts. Opening it is the only
+    // answer that can be trusted.
+    let settings =
+        Settings { codec, width: 1280, height: 720, fps: 60, ten_bit: false, quantiser: 40 };
+    open(vendor, device, &settings).is_ok()
+}
