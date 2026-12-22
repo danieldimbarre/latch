@@ -10,10 +10,12 @@ publish = false
 
 [workspace.dependencies]
 latch-core = { path = "crates/core" }
+latch-encode = { path = "crates/encode" }
 latch-mux = { path = "crates/mux" }
 postcard = { version = "1.2", features = ["use-std"] }
 serde = { version = "1.0", features = ["derive"] }
 toml = "1.2"
+windows = "0.101"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "allow"

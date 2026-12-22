@@ -1,0 +1,27 @@
+[package]
+name = "latch-encode"
+description = "Hardware video encoders behind one interface"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+latch-core.workspace = true
+latch-mux.workspace = true
+windows = { workspace = true, features = [
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Security",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+] }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+windows = { workspace = true, features = [
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Dxgi",
+] }
