@@ -12,6 +12,12 @@ use crate::config::Config;
 /// together, so a mismatch means a stale process is still running.
 pub const PROTOCOL: u32 = 1;
 
+/// Name of the pipe. It contains the user, because two people can be logged in.
+pub fn pipe_name() -> String {
+    let user = std::env::var("USERNAME").unwrap_or_default();
+    format!(r"\\.\pipe\latch-{}", user.replace('\\', "-"))
+}
+
 const MAX_FRAME: usize = 256 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -19,7 +25,10 @@ pub enum Request {
     Hello {
         protocol: u32,
     },
+    /// Everything the settings window shows. Lists devices, so ask only once.
     GetState,
+    /// Only the part that changes all the time.
+    GetStatus,
     SetConfig(#[serde(with = "as_toml")] Box<Config>),
     /// Save the last `seconds`, or the whole buffer.
     Save {
@@ -34,6 +43,7 @@ pub enum Request {
 pub enum Response {
     Hello { protocol: u32 },
     State(Box<State>),
+    Status(Status),
     Ok,
     Error(String),
 }
@@ -43,11 +53,13 @@ pub struct State {
     #[serde(with = "as_toml")]
     pub config: Box<Config>,
     pub status: Status,
+    /// Where clips go, also if the configuration leaves it open.
+    pub clip_folder: String,
     pub monitors: Vec<Monitor>,
     pub microphones: Vec<Device>,
     /// Executables that currently play or recently played sound.
     pub audio_apps: Vec<String>,
-    pub encoder: String,
+    /// Codecs that the GPU can encode.
     pub codecs: Vec<crate::config::Codec>,
 }
 
@@ -71,11 +83,12 @@ pub struct Status {
     pub recording: bool,
     pub paused: bool,
     pub error: Option<String>,
+    pub encoder: String,
     pub buffered_seconds: u32,
     pub ram_mb: u32,
     pub disk_mb: u32,
     pub bitrate_kbps: u32,
-    /// Average disk writes of the buffer since the start.
+    /// Disk writes of the buffer since the start.
     pub written_mb: u32,
     pub last_clip: Option<String>,
     /// Peak of each configured track, 0..=1.
