@@ -76,6 +76,20 @@ impl Shared {
         self.queue(jobs);
     }
 
+    /// Takes the headers of a new encoder. After a change of GPU they can
+    /// differ, and a clip only has room for one version, so what the old one
+    /// made cannot be used any more.
+    fn adopt(&self, format: &VideoFormat) {
+        let mut video = self.video.lock().unwrap();
+        if video.format.as_ref() == Some(format) {
+            return;
+        }
+        if video.format.replace(format.clone()).is_some() {
+            log!("another encoder took over, so the replay starts again");
+            self.ring.lock().unwrap().clear();
+        }
+    }
+
     fn queue(&self, jobs: Vec<SpillJob>) {
         for job in jobs {
             let _ = self.jobs.send(job);
@@ -446,6 +460,8 @@ struct VideoThread<'a> {
     /// Fixed for the whole recording. A game that changes the resolution is
     /// scaled, because one clip can only have one size.
     size: Option<(u32, u32)>,
+    /// Whether the headers of the present encoder are known.
+    settled: bool,
 }
 
 impl<'a> VideoThread<'a> {
@@ -455,7 +471,7 @@ impl<'a> VideoThread<'a> {
         // uses every core delays frames.
         let class = unsafe { AvSetMmThreadCharacteristicsW(w!("Capture"), &mut task) };
         let ticker = Ticker::new(shared.epoch, config.capture.fps);
-        let mut this = Self { shared, config, stop, ticker, size: None };
+        let mut this = Self { shared, config, stop, ticker, size: None, settled: false };
         while !stop.load(Relaxed) {
             if let Err(e) = this.record() {
                 shared.fail(Some(e));
@@ -500,6 +516,7 @@ impl<'a> VideoThread<'a> {
         .map_err(|e| format!("encoder: {e}"))?;
         log!("{} on {}", encoder.describe(), target.monitor.gpu);
         self.shared.video.lock().unwrap().encoder = encoder.describe();
+        self.settled = false;
 
         let mut capture = None;
         let mut retry = Instant::now();
@@ -577,24 +594,37 @@ impl<'a> VideoThread<'a> {
     }
 
     /// Encodes a frame, or finishes the stream.
-    fn encode(&self, encoder: &mut dyn Encoder, frame: Option<(usize, i64)>) -> Result<(), String> {
+    fn encode(
+        &mut self,
+        encoder: &mut dyn Encoder,
+        frame: Option<(usize, i64)>,
+    ) -> Result<(), String> {
+        let push = |key, dts, composition_offset, data: &[u8]| {
+            self.shared.push(Packet { track: 0, key, dts, composition_offset, data });
+        };
+        // The headers come with the first packets, and those have to wait until
+        // the headers were compared.
+        let mut first = Vec::new();
         let mut sink = |e: Encoded<'_>| {
-            self.shared.push(Packet {
-                track: 0,
-                key: e.key,
-                dts: e.dts,
-                composition_offset: e.composition_offset,
-                data: e.data,
-            });
+            if self.settled {
+                push(e.key, e.dts, e.composition_offset, e.data);
+            } else {
+                first.push((e.key, e.dts, e.composition_offset, e.data.to_vec()));
+            }
         };
         match frame {
             Some((surface, at)) => encoder.encode(surface, at, &mut sink),
             None => encoder.flush(&mut sink),
         }
         .map_err(|e| format!("encoder: {e}"))?;
-        let mut video = self.shared.video.lock().unwrap();
-        if video.format.is_none() {
-            video.format = encoder.format().cloned();
+        if !self.settled
+            && let Some(format) = encoder.format()
+        {
+            self.shared.adopt(format);
+            for (key, dts, offset, data) in first {
+                push(key, dts, offset, &data);
+            }
+            self.settled = true;
         }
         Ok(())
     }
@@ -632,12 +662,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_failing_disk_shortens_the_replay_until_it_is_back() {
-        let limits = Limits { seconds: 600, max_bytes: 512 * MB };
-        let small = Limits { max_bytes: 32 * MB, ..limits };
-        let (jobs, queue) = mpsc::channel();
-        let shared = Arc::new(Shared {
+    fn shared(jobs: mpsc::Sender<SpillJob>, limits: Limits) -> Arc<Shared> {
+        Arc::new(Shared {
             ring: Mutex::new(Ring::new(limits, 0, true)),
             jobs,
             store: None,
@@ -646,7 +672,44 @@ mod tests {
             disk: Default::default(),
             audio: Default::default(),
             waiting: AtomicU32::new(0),
-        });
+        })
+    }
+
+    #[test]
+    fn a_replay_never_mixes_the_headers_of_two_encoders() {
+        let shared = shared(mpsc::channel().0, Limits { seconds: 60, max_bytes: 64 * MB });
+        let format = |headers: &[u8]| VideoFormat {
+            codec: latch_core::media::VideoCodec::Hevc,
+            width: 1920,
+            height: 1080,
+            ten_bit: false,
+            headers: headers.to_vec(),
+        };
+        let push = |second: i64| {
+            let dts = second * TICKS_PER_SECOND;
+            let packet = Packet { track: 0, key: true, dts, composition_offset: 0, data: &[0; 64] };
+            shared.push(packet);
+        };
+        let held = || shared.ring.lock().unwrap().usage().bytes;
+        shared.adopt(&format(b"first"));
+        push(1);
+        push(2);
+        // The same GPU after a reset.
+        shared.adopt(&format(b"first"));
+        assert!(held() > 0);
+        shared.adopt(&format(b"second"));
+        assert_eq!(held(), 0);
+        assert_eq!(shared.video.lock().unwrap().format, Some(format(b"second")));
+        push(3);
+        assert!(held() > 0);
+    }
+
+    #[test]
+    fn a_failing_disk_shortens_the_replay_until_it_is_back() {
+        let limits = Limits { seconds: 600, max_bytes: 512 * MB };
+        let small = Limits { max_bytes: 32 * MB, ..limits };
+        let (jobs, queue) = mpsc::channel();
+        let shared = shared(jobs, limits);
         let disk = Arc::new(Disk(AtomicBool::new(false)));
         let (owner, store) = (Arc::downgrade(&shared), disk.clone());
         let writer =
