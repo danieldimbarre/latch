@@ -22,6 +22,10 @@ pub struct Packager {
     /// Decode times of the packets to come, unused for AV1. Drivers derive them
     /// from the frame rate, which is wrong when frames are skipped.
     decode_times: VecDeque<i64>,
+    /// Frames that the driver still holds, by the time they are shown.
+    held: Vec<i64>,
+    /// When the last key frame that came out is shown.
+    last_key: i64,
     started: bool,
     /// Time of the last key frame that was asked for.
     key_at: Option<i64>,
@@ -37,6 +41,8 @@ impl Packager {
             size: (settings.width, settings.height),
             frame_ticks: TICKS_PER_SECOND / settings.fps as i64,
             decode_times: VecDeque::new(),
+            held: Vec::new(),
+            last_key: i64::MIN,
             started: false,
             key_at: None,
             format: None,
@@ -55,6 +61,7 @@ impl Packager {
                 self.decode_times.extend((1..=REORDER).rev().map(|n| pts - n * self.frame_ticks));
             }
             self.decode_times.push_back(pts);
+            self.held.push(pts);
         }
         self.started = true;
         let interval = GOP_SECONDS as i64 * TICKS_PER_SECOND;
@@ -67,6 +74,17 @@ impl Packager {
 
     /// Passes one access unit on, in the order the driver delivers them.
     pub fn deliver(&mut self, unit: &[u8], key: bool, pts: i64, sink: Sink<'_>) {
+        self.held.retain(|at| *at != pts);
+        if key && self.codec != VideoCodec::Av1 {
+            // Some drivers drop frames without a word. Their decode times would
+            // delay all later packets. Whatever is older than the key frame
+            // before this one will not come any more.
+            let before = self.held.len();
+            self.held.retain(|at| *at > self.last_key);
+            let dropped = (before - self.held.len()).min(self.decode_times.len().saturating_sub(1));
+            self.decode_times.drain(..dropped);
+            self.last_key = pts;
+        }
         let dts = match self.codec {
             // AV1 hides reordering inside temporal units.
             VideoCodec::Av1 => pts,
@@ -97,5 +115,40 @@ impl Packager {
 
     pub fn format(&self) -> Option<&VideoFormat> {
         self.format.as_ref()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A driver without B-frames that drops one frame.
+    #[test]
+    fn a_dropped_frame_does_not_delay_the_rest() {
+        let settings = Settings {
+            codec: VideoCodec::Hevc,
+            width: 640,
+            height: 360,
+            fps: 60,
+            ten_bit: false,
+            quantiser: 30,
+        };
+        let mut packager = Packager::new(&settings);
+        let frame = TICKS_PER_SECOND / 60;
+        let mut delays = Vec::new();
+        for n in 0..500 {
+            let key = packager.submit(n * frame);
+            if n == 50 {
+                continue;
+            }
+            packager.deliver(&[], key, n * frame, &mut |e| {
+                delays.push((n, e.composition_offset as i64 / frame));
+            });
+        }
+        let delay = |n: i64| delays.iter().find(|d| d.0 == n).unwrap().1;
+        assert_eq!((delay(49), delay(51)), (REORDER, REORDER + 1));
+        assert_eq!(delay(120), REORDER + 1, "it may still come");
+        assert_eq!((delay(240), delay(499)), (REORDER, REORDER));
+        assert!(packager.held.is_empty());
     }
 }
