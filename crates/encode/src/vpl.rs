@@ -19,20 +19,14 @@ use latch_core::media::{TICKS_PER_SECOND, VideoCodec, VideoFormat};
 use windows::{
     Win32::{
         Foundation::ERROR_SUCCESS,
-        Graphics::{
-            Direct3D11::{
-                D3D11_BIND_RENDER_TARGET, D3D11_BIND_VIDEO_ENCODER, D3D11_TEXTURE2D_DESC,
-                D3D11_USAGE_DEFAULT, ID3D11Device, ID3D11Multithread, ID3D11Texture2D,
-            },
-            Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_SAMPLE_DESC},
-        },
+        Graphics::Direct3D11::{ID3D11Device, ID3D11Multithread, ID3D11Texture2D},
         System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW},
     },
     core::{HSTRING, Interface, w},
 };
 
 use crate::{
-    Encoder, Error, Settings, Sink,
+    Encoder, Error, Settings, Sink, input_textures,
     packager::{GOP_SECONDS, Packager},
     vpl_sys::*,
 };
@@ -227,23 +221,7 @@ impl VplEncoder {
         // Reordering holds a mini GOP, the queue holds `ASYNC_DEPTH`, one is
         // being filled and one is kept for repeats.
         let count = 4 + ASYNC_DEPTH as usize + 3;
-        for _ in 0..count {
-            let desc = D3D11_TEXTURE2D_DESC {
-                Width: settings.width,
-                Height: settings.height,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: if settings.ten_bit { DXGI_FORMAT_P010 } else { DXGI_FORMAT_NV12 },
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_VIDEO_ENCODER.0) as u32,
-                CPUAccessFlags: 0,
-                MiscFlags: 0,
-            };
-            let mut texture = None;
-            device.CreateTexture2D(&desc, None, Some(&mut texture))?;
-            self.textures.extend(texture);
-        }
+        *self.textures = input_textures(device, settings, count, true)?;
         Ok(())
     }
 

@@ -6,6 +6,8 @@
 //! Intel is implemented through the VPL runtime that ships with the driver.
 //! NVENC, AMF or D3D12 only need another [`Encoder`] and an arm in [`open`].
 
+mod nvenc;
+mod nvenc_sys;
 mod packager;
 mod vpl;
 mod vpl_sys;
@@ -13,9 +15,16 @@ mod vpl_sys;
 use std::fmt;
 
 use latch_core::media::{VideoCodec, VideoFormat};
-use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
+use windows::Win32::Graphics::{
+    Direct3D11::{
+        D3D11_BIND_RENDER_TARGET, D3D11_BIND_VIDEO_ENCODER, D3D11_TEXTURE2D_DESC,
+        D3D11_USAGE_DEFAULT, ID3D11Device, ID3D11Texture2D,
+    },
+    Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_SAMPLE_DESC},
+};
 
 pub const VENDOR_INTEL: u32 = 0x8086;
+pub const VENDOR_NVIDIA: u32 = 0x10de;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Settings {
@@ -108,8 +117,40 @@ pub fn open(
 ) -> Result<Box<dyn Encoder>, Error> {
     match vendor {
         VENDOR_INTEL => Ok(Box::new(vpl::VplEncoder::new(device, settings)?)),
+        VENDOR_NVIDIA => Ok(Box::new(nvenc::NvencEncoder::new(device, settings)?)),
         other => Err(Error::UnsupportedGpu(other)),
     }
+}
+
+/// Textures that the capture side renders into and the encoder reads.
+fn input_textures(
+    device: &ID3D11Device,
+    settings: &Settings,
+    count: usize,
+    video_encoder: bool,
+) -> Result<Vec<ID3D11Texture2D>, Error> {
+    let bind =
+        D3D11_BIND_RENDER_TARGET.0 | if video_encoder { D3D11_BIND_VIDEO_ENCODER.0 } else { 0 };
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: settings.width,
+        Height: settings.height,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: if settings.ten_bit { DXGI_FORMAT_P010 } else { DXGI_FORMAT_NV12 },
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: bind as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let mut textures = Vec::with_capacity(count);
+    for _ in 0..count {
+        let mut texture = None;
+        // SAFETY: the description is complete and outlives the call.
+        unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture))? };
+        textures.extend(texture);
+    }
+    Ok(textures)
 }
 
 /// Whether the GPU can encode `codec`.
