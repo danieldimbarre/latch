@@ -48,3 +48,23 @@ pub struct Packet<'a> {
     pub composition_offset: i32,
     pub data: &'a [u8],
 }
+
+/// Start of a session on the Windows performance counter, in units of 100 ns.
+/// Audio devices stamp their packets with this clock, so audio and video share
+/// a timeline without any further synchronisation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Epoch(pub i64);
+
+impl Epoch {
+    /// Session ticks at a counter value.
+    pub fn ticks(self, counter: i64) -> i64 {
+        // 720 000 / 10 000 000
+        (counter - self.0) * 9 / 125
+    }
+
+    /// Index of the audio sample that is played at a counter value.
+    pub fn sample(self, counter: i64) -> i64 {
+        // 48 000 / 10 000 000
+        (counter - self.0) * 3 / 625
+    }
+}
