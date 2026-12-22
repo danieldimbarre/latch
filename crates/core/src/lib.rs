@@ -4,6 +4,7 @@
 //! on any machine.
 
 pub mod config;
+pub mod hotkey;
 pub mod ipc;
 pub mod media;
 pub mod ring;

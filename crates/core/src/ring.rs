@@ -326,6 +326,15 @@ impl Ring {
         self.spilled_bytes += BLOCK_SIZE as u64;
     }
 
+    /// Changes the window. A smaller one takes effect with the next key frame.
+    pub fn set_limits(&mut self, limits: Limits) {
+        self.limits = limits;
+    }
+
+    pub fn limits(&self) -> Limits {
+        self.limits
+    }
+
     /// Changes the RAM budget. When it shrinks below what is held, the
     /// *newest* RAM blocks go to disk first: they would occupy RAM for longest,
     /// while the oldest are about to expire without ever being written.
@@ -397,7 +406,7 @@ impl Ring {
     pub fn usage(&self) -> Usage {
         let ram = self.ram_bytes();
         let window = self.limits.seconds as i64 * TICKS_PER_SECOND;
-        let start = self.gops.get(1).or(self.gops.front()).map_or(self.last_dts, |g| g.start);
+        let start = self.gops.front().map_or(self.last_dts, |g| g.start);
         Usage {
             ticks: (self.last_dts - start).clamp(0, window),
             bytes: self.gops.front().map_or(0, |g| self.head() - g.base),
