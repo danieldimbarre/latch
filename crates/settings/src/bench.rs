@@ -2,7 +2,7 @@
 //! and this shows what it says.
 
 use std::{
-    io::{self, BufReader},
+    io::{self, BufReader, ErrorKind},
     os::windows::process::CommandExt,
     process::{Child, Command, Stdio},
     sync::mpsc::{Receiver, TryRecvError, channel},
@@ -60,6 +60,9 @@ impl Bench {
         });
         let (child, failed) = match started {
             Ok(child) => (Some(child), None),
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                (None, Some(Err("Falta o latch-bench.exe. Instale o Latch de novo.".into())))
+            }
             Err(e) => (None, Some(Err(format!("O teste não abriu: {e}")))),
         };
         Self { child, events, progress: 0.0, step: Step::Prepare, result: failed }
