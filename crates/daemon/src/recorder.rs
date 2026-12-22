@@ -1,6 +1,7 @@
 //! Runs capture, encoder, audio and buffer, and saves clips from them.
 
 use std::{
+    collections::VecDeque,
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -44,6 +45,8 @@ const PATIENCE: Duration = Duration::from_millis(100);
 const SEARCH: Duration = Duration::from_secs(5);
 /// Seconds after which everything that only the start needed is loaded.
 const SETTLED: i64 = 10;
+/// Blocks of one megabyte that may wait for the disk.
+const BACKLOG: usize = 8;
 
 /// State shared by the threads of one recording.
 struct Shared {
@@ -336,14 +339,25 @@ fn save(
 
 /// Moves blocks to disk until the recording is gone. While that fails, they
 /// stay in memory and the replay gets as short as the second limit asks.
+///
+/// Writes give way to other programs. On a disk that is busy all the time, like
+/// on a loading screen, that leaves one or two per second, so they stop doing it
+/// when too many blocks wait in memory.
 fn write_blocks(
     store: &dyn BlockStore,
     queue: &mpsc::Receiver<SpillJob>,
     owner: &std::sync::Weak<Shared>,
     [limits, small]: [Limits; 2],
 ) {
-    let mut failed = false;
-    while let Ok(job) = queue.recv() {
+    let (mut failed, mut hurried) = (false, false);
+    let mut waiting = VecDeque::new();
+    while let Some(job) = waiting.pop_front().or_else(|| queue.recv().ok()) {
+        waiting.extend(queue.try_iter());
+        let late = waiting.len() > if hurried { 0 } else { BACKLOG };
+        if late != hurried {
+            hurried = late;
+            store.hurry(late);
+        }
         let result = job.run(store);
         // An expired block must not be kept alive by a waiting thread.
         drop(job);
@@ -810,6 +824,57 @@ mod tests {
         assert_eq!(shared.video.lock().unwrap().format, Some(format(b"second")));
         push(3);
         assert!(held() > 0);
+    }
+
+    /// A disk that is so busy that writes only get through in a hurry.
+    #[derive(Default)]
+    struct BusyDisk {
+        hurry: AtomicBool,
+        /// Whether each write was made in a hurry.
+        writes: Mutex<Vec<bool>>,
+    }
+
+    impl BlockStore for BusyDisk {
+        fn write(&self, _: u32, _: &[u8]) -> io::Result<()> {
+            let hurry = self.hurry.load(Relaxed);
+            std::thread::sleep(Duration::from_millis(if hurry { 1 } else { 100 }));
+            self.writes.lock().unwrap().push(hurry);
+            Ok(())
+        }
+
+        fn read(&self, _: u32, _: &mut [u8]) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn hurry(&self, now: bool) {
+            self.hurry.store(now, Relaxed);
+        }
+    }
+
+    #[test]
+    fn a_busy_disk_does_not_fill_the_memory() {
+        let limits = Limits { seconds: 600, max_bytes: 512 * MB };
+        let (jobs, queue) = mpsc::channel();
+        let shared = shared(jobs, limits);
+        let disk = Arc::new(BusyDisk::default());
+        let (owner, store) = (Arc::downgrade(&shared), disk.clone());
+        let writer =
+            spawn("buffer", move || write_blocks(&*store, &queue, &owner, [limits, limits]));
+        let data = vec![1; MB as usize];
+        let mut most = 0;
+        for n in 0..100 {
+            let dts = n * TICKS_PER_SECOND;
+            shared.push(Packet { track: 0, key: true, dts, composition_offset: 0, data: &data });
+            most = most.max(shared.ring.lock().unwrap().usage().ram_bytes);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // What arrives during one slow write comes on top.
+        assert!(most < (BACKLOG as u64 + 40) * MB, "{} MB", most / MB);
+        drop(shared);
+        writer.join().unwrap();
+        let writes = disk.writes.lock().unwrap();
+        assert!(!writes[0] && !writes.last().unwrap(), "gives way again once it caught up");
+        assert!(writes.iter().any(|hurry| *hurry));
     }
 
     #[test]

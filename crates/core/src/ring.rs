@@ -91,6 +91,8 @@ pub trait BlockStore: Send + Sync {
     fn write(&self, slot: u32, data: &[u8]) -> io::Result<()>;
     /// Reads one whole block into a page aligned buffer.
     fn read(&self, slot: u32, data: &mut [u8]) -> io::Result<()>;
+    /// Whether writes should stop giving way to other programs.
+    fn hurry(&self, _now: bool) {}
 }
 
 /// Hands out store slots, lowest first so that the file grows in order.

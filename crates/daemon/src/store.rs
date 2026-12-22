@@ -11,6 +11,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering::Relaxed},
 };
 
+use crate::log;
 use latch_core::ring::{BLOCK_SIZE, BlockStore};
 use windows::Win32::{
     Foundation::HANDLE,
@@ -18,7 +19,8 @@ use windows::Win32::{
         FILE_ALLOCATION_INFO, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NOT_CONTENT_INDEXED,
         FILE_ATTRIBUTE_TEMPORARY, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_NO_BUFFERING,
         FILE_IO_PRIORITY_HINT_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        FileAllocationInfo, FileIoPriorityHintInfo, IoPriorityHintLow, SetFileInformationByHandle,
+        FileAllocationInfo, FileIoPriorityHintInfo, IoPriorityHintLow, IoPriorityHintNormal,
+        PRIORITY_HINT, SetFileInformationByHandle,
     },
 };
 
@@ -66,18 +68,28 @@ impl DiskStore {
             .share_mode(share)
             .custom_flags(FILE_FLAG_NO_BUFFERING.0)
             .open(&path)?;
+        let store = Self { writer, reader, reserved: AtomicU64::new(0) };
         // Loading a level matters more than writing the buffer.
-        let hint = FILE_IO_PRIORITY_HINT_INFO { PriorityHint: IoPriorityHintLow };
+        if let Err(e) = store.prioritise(IoPriorityHintLow) {
+            log!("the buffer competes with games for the disk: {e}");
+        }
+        Ok(store)
+    }
+
+    fn prioritise(&self, hint: PRIORITY_HINT) -> windows::core::Result<()> {
+        /// Windows wants eight byte alignment, which the plain type lacks.
+        #[repr(C, align(8))]
+        struct Aligned(FILE_IO_PRIORITY_HINT_INFO);
+        let hint = Aligned(FILE_IO_PRIORITY_HINT_INFO { PriorityHint: hint });
         // SAFETY: the structure matches the information class.
         unsafe {
-            let _ = SetFileInformationByHandle(
-                HANDLE(writer.as_raw_handle()),
+            SetFileInformationByHandle(
+                HANDLE(self.writer.as_raw_handle()),
                 FileIoPriorityHintInfo,
                 (&raw const hint).cast(),
-                size_of_val(&hint) as u32,
-            );
+                size_of::<FILE_IO_PRIORITY_HINT_INFO>() as u32,
+            )
         }
-        Ok(Self { writer, reader, reserved: AtomicU64::new(0) })
     }
 
     /// Makes room for the file to grow to `end`. If this fails the write will
@@ -131,6 +143,10 @@ impl BlockStore for DiskStore {
             _ => Err(io::ErrorKind::UnexpectedEof.into()),
         }
     }
+
+    fn hurry(&self, now: bool) {
+        let _ = self.prioritise(if now { IoPriorityHintNormal } else { IoPriorityHintLow });
+    }
 }
 
 /// Bytes a user may still write to the volume of `folder`.
@@ -159,6 +175,8 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("latch-store-{}", std::process::id()));
         let store = DiskStore::create(&folder).unwrap();
         let mut block = PageBuf::new();
+        store.prioritise(IoPriorityHintNormal).unwrap();
+        store.prioritise(IoPriorityHintLow).unwrap();
         for slot in [0u32, 5, 2] {
             block.fill(slot as u8 + 1);
             store.write(slot, &block).unwrap();
