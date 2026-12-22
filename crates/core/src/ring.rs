@@ -1,0 +1,709 @@
+//! The replay ring.
+//!
+//! Encoded packets of every track are appended to one logical byte log that is
+//! cut into 1 MiB blocks. A block lives either in RAM or in a slot of a
+//! [`BlockStore`]. Because the log already has the byte layout of an MP4 `mdat`
+//! box, saving a replay is a sequential copy of blocks plus a sample table.
+//!
+//! # Placement
+//!
+//! Spilling the *oldest* blocks once a RAM budget is full writes every block
+//! to disk sooner or later and saves nothing. The hybrid mode instead decides
+//! when a block is *sealed*: if the budget has room the block stays in RAM
+//! until it expires, otherwise it goes straight to disk. With a budget that
+//! holds a fraction `f` of the window, only `1 - f` of the stream is written.
+
+use std::{
+    alloc::{Layout, alloc, dealloc, handle_alloc_error},
+    collections::VecDeque,
+    io,
+    ops::{Deref, DerefMut},
+    ptr::NonNull,
+    sync::{Arc, Mutex, RwLock},
+};
+
+use crate::media::{Packet, TICKS_PER_SECOND};
+
+pub const BLOCK_SIZE: usize = 1 << 20;
+
+/// Alignment that satisfies unbuffered I/O on every common drive.
+pub const PAGE: usize = 4096;
+
+/// A page aligned block, usable for unbuffered I/O.
+pub struct PageBuf(NonNull<u8>);
+
+// SAFETY: `PageBuf` uniquely owns its allocation.
+unsafe impl Send for PageBuf {}
+unsafe impl Sync for PageBuf {}
+
+impl PageBuf {
+    const LAYOUT: Layout = match Layout::from_size_align(BLOCK_SIZE, PAGE) {
+        Ok(layout) => layout,
+        Err(_) => panic!("invalid block layout"),
+    };
+
+    pub fn new() -> Self {
+        // SAFETY: the layout is not zero sized. The first `write` or `read`
+        // fills the bytes before anybody looks at them.
+        let ptr = unsafe { alloc(Self::LAYOUT) };
+        let Some(ptr) = NonNull::new(ptr) else { handle_alloc_error(Self::LAYOUT) };
+        // Zeroing a recycled block costs far less than one encoded frame and
+        // keeps every byte initialised.
+        unsafe { ptr.as_ptr().write_bytes(0, BLOCK_SIZE) };
+        Self(ptr)
+    }
+}
+
+impl Default for PageBuf {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for PageBuf {
+    fn drop(&mut self) {
+        // SAFETY: allocated in `new` with the same layout.
+        unsafe { dealloc(self.0.as_ptr(), Self::LAYOUT) }
+    }
+}
+
+impl Deref for PageBuf {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        // SAFETY: owned and initialised for `BLOCK_SIZE` bytes.
+        unsafe { std::slice::from_raw_parts(self.0.as_ptr(), BLOCK_SIZE) }
+    }
+}
+
+impl DerefMut for PageBuf {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        // SAFETY: as above, and borrowed mutably.
+        unsafe { std::slice::from_raw_parts_mut(self.0.as_ptr(), BLOCK_SIZE) }
+    }
+}
+
+/// Fixed-size slots on a disk.
+pub trait BlockStore: Send + Sync {
+    /// Writes one whole block. `data` is page aligned and [`BLOCK_SIZE`] long.
+    fn write(&self, slot: u32, data: &[u8]) -> io::Result<()>;
+    /// Reads one whole block into a page aligned buffer.
+    fn read(&self, slot: u32, data: &mut [u8]) -> io::Result<()>;
+}
+
+/// Hands out store slots, lowest first so that the file grows in order.
+#[derive(Default)]
+struct Slots {
+    free: Mutex<(std::collections::BTreeSet<u32>, u32)>,
+}
+
+impl Slots {
+    fn take(&self) -> u32 {
+        let mut state = self.free.lock().unwrap();
+        state.0.pop_first().unwrap_or_else(|| {
+            state.1 += 1;
+            state.1 - 1
+        })
+    }
+
+    fn give(&self, slot: u32) {
+        self.free.lock().unwrap().0.insert(slot);
+    }
+}
+
+struct DiskSlot {
+    slot: u32,
+    slots: Arc<Slots>,
+}
+
+impl Drop for DiskSlot {
+    fn drop(&mut self) {
+        self.slots.give(self.slot);
+    }
+}
+
+enum Place {
+    Ram(PageBuf),
+    Disk(DiskSlot),
+}
+
+/// A sealed block. Snapshots keep it alive after the ring has dropped it.
+pub struct Block {
+    place: RwLock<Place>,
+}
+
+impl Block {
+    /// Calls `f` with the bytes of the block, reading them back if needed.
+    pub fn with<R>(
+        &self,
+        store: Option<&dyn BlockStore>,
+        scratch: &mut PageBuf,
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> io::Result<R> {
+        match &*self.place.read().unwrap() {
+            Place::Ram(buf) => Ok(f(buf)),
+            Place::Disk(disk) => {
+                let store = store.ok_or_else(|| io::Error::other("block store is gone"))?;
+                store.read(disk.slot, scratch)?;
+                Ok(f(scratch))
+            }
+        }
+    }
+
+    fn in_ram(&self) -> bool {
+        matches!(&*self.place.read().unwrap(), Place::Ram(_))
+    }
+}
+
+/// A block that the policy wants on disk. Run [`SpillJob::run`] on an I/O
+/// thread; until it succeeds the block simply stays in RAM.
+pub struct SpillJob {
+    block: Arc<Block>,
+    slots: Arc<Slots>,
+}
+
+impl SpillJob {
+    pub fn run(&self, store: &dyn BlockStore) -> io::Result<()> {
+        // Only the ring and snapshots hold strong references. If they are all
+        // gone the block expired while queued and must not cost a write.
+        if Arc::strong_count(&self.block) == 1 {
+            return Ok(());
+        }
+        let disk = DiskSlot { slot: self.slots.take(), slots: self.slots.clone() };
+        match &*self.block.place.read().unwrap() {
+            Place::Ram(buf) => store.write(disk.slot, buf)?,
+            Place::Disk(_) => return Ok(()),
+        }
+        *self.block.place.write().unwrap() = Place::Disk(disk);
+        Ok(())
+    }
+}
+
+/// One packet in the log. Offsets are relative to its GOP to stay at 16 bytes:
+/// twenty minutes with three audio tracks need about 240 000 of these.
+#[derive(Clone, Copy, Debug)]
+struct Entry {
+    offset: u32,
+    /// Bits 0..26 length, 26..31 track, 31 key frame.
+    packed: u32,
+    dts: i32,
+    composition_offset: i32,
+}
+
+const LEN_BITS: u32 = 26;
+
+#[derive(Clone, Debug)]
+struct Gop {
+    /// Position in the log of offset 0.
+    base: u64,
+    /// Decode time of the key frame.
+    start: i64,
+    entries: Vec<Entry>,
+}
+
+/// Limits of the ring.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    /// Length of the replay window in seconds.
+    pub seconds: u32,
+    /// Upper bound for the whole log. Constant-quality encoding has no bitrate
+    /// ceiling, so this is what protects the machine from an unusual scene.
+    pub max_bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Usage {
+    /// Seconds of video that a save would contain right now, in ticks.
+    pub ticks: i64,
+    pub bytes: u64,
+    pub ram_bytes: u64,
+    pub disk_bytes: u64,
+    /// Bytes handed to the I/O thread since the start.
+    pub spilled_bytes: u64,
+}
+
+pub struct Ring {
+    limits: Limits,
+    /// RAM that sealed blocks may occupy. 0 sends everything to disk.
+    ram_budget: u64,
+    has_store: bool,
+    blocks: VecDeque<Arc<Block>>,
+    /// Log index of `blocks[0]`.
+    first_block: u64,
+    /// The open block and its fill level.
+    open: PageBuf,
+    fill: usize,
+    gops: VecDeque<Gop>,
+    slots: Arc<Slots>,
+    jobs: Vec<SpillJob>,
+    /// Queued for disk but still in RAM; indices into the log.
+    spilling: VecDeque<u64>,
+    spilled_bytes: u64,
+    last_dts: i64,
+}
+
+impl Ring {
+    /// `ram_budget` is ignored without a store, because there is nowhere else
+    /// to put the data.
+    pub fn new(limits: Limits, ram_budget: u64, has_store: bool) -> Self {
+        Self {
+            limits,
+            ram_budget,
+            has_store,
+            blocks: VecDeque::new(),
+            first_block: 0,
+            open: PageBuf::new(),
+            fill: 0,
+            gops: VecDeque::new(),
+            slots: Arc::default(),
+            jobs: Vec::new(),
+            spilling: VecDeque::new(),
+            spilled_bytes: 0,
+            last_dts: 0,
+        }
+    }
+
+    fn head(&self) -> u64 {
+        (self.first_block + self.blocks.len() as u64) * BLOCK_SIZE as u64 + self.fill as u64
+    }
+
+    /// Appends a packet. Everything before the first video key frame is
+    /// dropped, because no decoder could use it.
+    pub fn push(&mut self, packet: Packet<'_>) {
+        debug_assert!(packet.data.len() < 1 << LEN_BITS && packet.track < 32);
+        if packet.track == 0 && packet.key {
+            self.evict(packet.dts);
+            self.gops.push_back(Gop {
+                base: self.head(),
+                start: packet.dts,
+                // Two seconds of 60 fps video and three audio tracks.
+                entries: Vec::with_capacity(self.gops.back().map_or(420, |g| g.entries.len() + 8)),
+            });
+        }
+        let head = self.head();
+        let Some(gop) = self.gops.back_mut() else { return };
+        gop.entries.push(Entry {
+            offset: (head - gop.base) as u32,
+            packed: packet.data.len() as u32
+                | (packet.track as u32) << LEN_BITS
+                | (packet.key as u32) << 31,
+            dts: (packet.dts - gop.start) as i32,
+            composition_offset: packet.composition_offset,
+        });
+        if packet.track == 0 {
+            self.last_dts = packet.dts;
+        }
+        self.append(packet.data);
+    }
+
+    fn append(&mut self, mut data: &[u8]) {
+        while !data.is_empty() {
+            let take = data.len().min(BLOCK_SIZE - self.fill);
+            self.open[self.fill..self.fill + take].copy_from_slice(&data[..take]);
+            self.fill += take;
+            data = &data[take..];
+            if self.fill == BLOCK_SIZE {
+                self.seal();
+            }
+        }
+    }
+
+    fn seal(&mut self) {
+        let full = std::mem::take(&mut self.open);
+        self.fill = 0;
+        self.blocks.push_back(Arc::new(Block { place: RwLock::new(Place::Ram(full)) }));
+        if self.has_store {
+            let kept = self.ram_bytes() - self.pending_bytes();
+            if kept > self.ram_budget {
+                self.spill(self.first_block + self.blocks.len() as u64 - 1);
+            }
+        }
+    }
+
+    fn spill(&mut self, index: u64) {
+        let block = self.blocks[(index - self.first_block) as usize].clone();
+        self.jobs.push(SpillJob { block, slots: self.slots.clone() });
+        self.spilling.push_back(index);
+        self.spilled_bytes += BLOCK_SIZE as u64;
+    }
+
+    /// Changes the RAM budget. When it shrinks below what is held, the
+    /// *newest* RAM blocks go to disk first: they would occupy RAM for longest,
+    /// while the oldest are about to expire without ever being written.
+    pub fn set_ram_budget(&mut self, bytes: u64) {
+        self.ram_budget = bytes;
+        if !self.has_store {
+            return;
+        }
+        let mut excess =
+            (self.ram_bytes() - self.pending_bytes()).saturating_sub(bytes) / BLOCK_SIZE as u64;
+        for i in (0..self.blocks.len()).rev() {
+            if excess == 0 {
+                break;
+            }
+            let index = self.first_block + i as u64;
+            if self.blocks[i].in_ram() && !self.spilling.contains(&index) {
+                self.spill(index);
+                excess -= 1;
+            }
+        }
+    }
+
+    /// Takes the blocks that should be written to disk.
+    pub fn take_jobs(&mut self) -> Vec<SpillJob> {
+        std::mem::take(&mut self.jobs)
+    }
+
+    /// Drops GOPs that a save ending at `now` no longer needs. One extra GOP is
+    /// kept because its tail holds audio that belongs to the next key frame.
+    fn evict(&mut self, now: i64) {
+        let window = self.limits.seconds as i64 * TICKS_PER_SECOND;
+        while self.gops.len() > 2
+            && (now - self.gops[2].start >= window
+                || self.head() - self.gops[0].base > self.limits.max_bytes)
+        {
+            self.gops.pop_front();
+        }
+        let Some(first) = self.gops.front() else { return };
+        let keep = first.base / BLOCK_SIZE as u64;
+        while self.first_block < keep && !self.blocks.is_empty() {
+            self.blocks.pop_front();
+            self.first_block += 1;
+        }
+        let first_block = self.first_block;
+        self.jobs.retain(|job| Arc::strong_count(&job.block) > 1);
+        self.spilling.retain(|index| *index >= first_block);
+    }
+
+    fn ram_bytes(&self) -> u64 {
+        self.blocks.iter().filter(|b| b.in_ram()).count() as u64 * BLOCK_SIZE as u64
+    }
+
+    fn pending_bytes(&mut self) -> u64 {
+        let (first, blocks) = (self.first_block, &self.blocks);
+        self.spilling.retain(|i| blocks.get((i - first) as usize).is_some_and(|b| b.in_ram()));
+        self.spilling.len() as u64 * BLOCK_SIZE as u64
+    }
+
+    /// Forgets everything, for example after a change of resolution.
+    pub fn clear(&mut self) {
+        self.first_block += self.blocks.len() as u64 + 1;
+        self.fill = 0;
+        self.blocks.clear();
+        self.gops.clear();
+        self.jobs.clear();
+        self.spilling.clear();
+    }
+
+    pub fn usage(&self) -> Usage {
+        let ram = self.ram_bytes();
+        let window = self.limits.seconds as i64 * TICKS_PER_SECOND;
+        let start = self.gops.get(1).or(self.gops.front()).map_or(self.last_dts, |g| g.start);
+        Usage {
+            ticks: (self.last_dts - start).clamp(0, window),
+            bytes: self.gops.front().map_or(0, |g| self.head() - g.base),
+            ram_bytes: ram + BLOCK_SIZE as u64,
+            disk_bytes: self.blocks.len() as u64 * BLOCK_SIZE as u64 - ram,
+            spilled_bytes: self.spilled_bytes,
+        }
+    }
+
+    /// Decode time of the newest video packet.
+    pub fn last_video_dts(&self) -> i64 {
+        self.last_dts
+    }
+
+    /// Freezes the last `seconds` before `end`. This copies the sample index
+    /// and at most one open block; all sealed blocks are shared.
+    pub fn snapshot(&self, end: i64, seconds: u32) -> Option<Snapshot> {
+        let from = end - seconds as i64 * TICKS_PER_SECOND;
+        // The clip starts on the last key frame at or before the wanted time,
+        // so it is never shorter than asked for.
+        let first = self.gops.iter().rposition(|g| g.start <= from).unwrap_or(0);
+        let start = self.gops.get(first)?.start;
+        let mut samples = Vec::new();
+        for (i, gop) in self.gops.iter().enumerate().skip(first.saturating_sub(1)) {
+            for e in &gop.entries {
+                let track = (e.packed >> LEN_BITS & 31) as u8;
+                let dts = gop.start + e.dts as i64;
+                let video = track == 0;
+                // Video is cut at GOPs; audio keeps two frames of lead-in so
+                // that the decoder has settled when the clip starts.
+                let lead = 2 * 1024 * crate::media::TICKS_PER_AUDIO_SAMPLE;
+                if (video && i < first) || (!video && dts < start - lead) {
+                    continue;
+                }
+                if dts > end {
+                    continue;
+                }
+                samples.push(Sample {
+                    position: gop.base + e.offset as u64,
+                    len: e.packed & ((1 << LEN_BITS) - 1),
+                    track,
+                    key: e.packed >> 31 != 0,
+                    dts,
+                    composition_offset: e.composition_offset,
+                });
+            }
+        }
+        let low = samples.iter().map(|s| s.position).min()?;
+        let high = samples.iter().map(|s| s.position + s.len as u64).max()?;
+        let block = BLOCK_SIZE as u64;
+        let (from_block, to_block) = (low / block, high.div_ceil(block));
+        let sealed = self.first_block + self.blocks.len() as u64;
+        let blocks: Vec<_> = (from_block..to_block.min(sealed))
+            .map(|i| self.blocks[(i - self.first_block) as usize].clone())
+            .collect();
+        let tail = (to_block > sealed).then(|| {
+            let mut copy = PageBuf::new();
+            copy[..self.fill].copy_from_slice(&self.open[..self.fill]);
+            copy
+        });
+        Some(Snapshot { samples, start, base: from_block * block, end: high, blocks, tail })
+    }
+}
+
+/// One sample of a frozen replay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sample {
+    /// Position in the log.
+    pub position: u64,
+    pub len: u32,
+    pub track: u8,
+    pub key: bool,
+    pub dts: i64,
+    pub composition_offset: i32,
+}
+
+/// A frozen replay that no longer needs the ring.
+pub struct Snapshot {
+    /// In log order, which is decode order within each track.
+    pub samples: Vec<Sample>,
+    /// Decode time of the first video sample.
+    pub start: i64,
+    /// Log position of the first byte of the first block.
+    pub base: u64,
+    /// Log position just after the last byte.
+    pub end: u64,
+    blocks: Vec<Arc<Block>>,
+    tail: Option<PageBuf>,
+}
+
+impl Snapshot {
+    /// Bytes from the start of the first block to the end of the last sample.
+    pub fn len(&self) -> u64 {
+        self.end - self.base
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.samples.is_empty()
+    }
+
+    /// Visits the log from [`Snapshot::base`] in whole, page aligned blocks.
+    /// The last one may contain stale bytes after [`Snapshot::end`].
+    pub fn for_each_block(
+        &self,
+        store: Option<&dyn BlockStore>,
+        mut f: impl FnMut(&[u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let mut scratch = PageBuf::new();
+        for block in &self.blocks {
+            block.with(store, &mut scratch, &mut f)??;
+        }
+        self.tail.as_ref().map_or(Ok(()), |tail| f(tail))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[derive(Default)]
+    struct MemoryStore {
+        slots: Mutex<Vec<Option<Vec<u8>>>>,
+        written: AtomicU64,
+    }
+
+    impl BlockStore for MemoryStore {
+        fn write(&self, slot: u32, data: &[u8]) -> io::Result<()> {
+            assert_eq!(data.as_ptr() as usize % PAGE, 0);
+            let mut slots = self.slots.lock().unwrap();
+            if slots.len() <= slot as usize {
+                slots.resize(slot as usize + 1, None);
+            }
+            slots[slot as usize] = Some(data.to_vec());
+            self.written.fetch_add(data.len() as u64, Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn read(&self, slot: u32, data: &mut [u8]) -> io::Result<()> {
+            data.copy_from_slice(self.slots.lock().unwrap()[slot as usize].as_ref().unwrap());
+            Ok(())
+        }
+    }
+
+    const FRAME: i64 = TICKS_PER_SECOND / 60;
+
+    fn payload(frame: i64, len: usize) -> Vec<u8> {
+        (0..len).map(|i| (frame as usize * 31 + i * 7) as u8).collect()
+    }
+
+    /// Feeds `frames` frames with a key frame every 120, running spill jobs.
+    fn feed(ring: &mut Ring, store: Option<&MemoryStore>, range: std::ops::Range<i64>, len: usize) {
+        for n in range {
+            let data = payload(n, len);
+            ring.push(Packet {
+                track: 0,
+                key: n % 120 == 0,
+                dts: n * FRAME,
+                composition_offset: 0,
+                data: &data,
+            });
+            for job in ring.take_jobs() {
+                job.run(store.unwrap()).unwrap();
+            }
+        }
+    }
+
+    fn contents(snapshot: &Snapshot, store: Option<&dyn BlockStore>) -> Vec<u8> {
+        let mut all = Vec::new();
+        snapshot
+            .for_each_block(store, |b| {
+                all.extend_from_slice(b);
+                Ok(())
+            })
+            .unwrap();
+        all
+    }
+
+    fn check(snapshot: &Snapshot, store: Option<&dyn BlockStore>, len: usize) {
+        let all = contents(snapshot, store);
+        for s in snapshot.samples.iter().filter(|s| s.track == 0) {
+            let at = (s.position - snapshot.base) as usize;
+            assert_eq!(&all[at..at + s.len as usize], &payload(s.dts / FRAME, len)[..]);
+        }
+    }
+
+    fn limits(seconds: u32) -> Limits {
+        Limits { seconds, max_bytes: u64::MAX }
+    }
+
+    #[test]
+    fn keeps_the_whole_window_and_no_more() {
+        let mut ring = Ring::new(limits(20), 0, false);
+        feed(&mut ring, None, 0..60 * 60, 20_000);
+        let end = ring.last_video_dts();
+        let snapshot = ring.snapshot(end, 20).unwrap();
+        let ticks = end - snapshot.start;
+        assert!(ticks >= 20 * TICKS_PER_SECOND, "clip is shorter than asked for");
+        assert!(ticks <= 22 * TICKS_PER_SECOND, "clip is more than one GOP too long");
+        assert!(snapshot.samples[0].key);
+        assert!(ring.usage().bytes < 27 * 60 * 20_000);
+        check(&snapshot, None, 20_000);
+    }
+
+    #[test]
+    fn every_mode_returns_the_same_bytes() {
+        let len = 30_011;
+        for budget in [0, 8 << 20, 1 << 40] {
+            let store = MemoryStore::default();
+            let mut ring = Ring::new(limits(10), budget, true);
+            feed(&mut ring, Some(&store), 0..1800, len);
+            let snapshot = ring.snapshot(ring.last_video_dts(), 10).unwrap();
+            check(&snapshot, Some(&store), len);
+        }
+    }
+
+    #[test]
+    fn hybrid_writes_only_the_share_that_does_not_fit() {
+        // 60 fps * 34952 B = 2 MiB/s, so a 64 s window needs 128 MiB.
+        let run = |budget: u64| {
+            let store = MemoryStore::default();
+            let mut ring = Ring::new(limits(64), budget, true);
+            feed(&mut ring, Some(&store), 0..60 * 600, 34_952);
+            assert!(ring.usage().ram_bytes <= budget + 3 * BLOCK_SIZE as u64);
+            store.written.load(Ordering::Relaxed) as f64
+        };
+        let disk = run(0);
+        let half = run(66 << 20);
+        assert!((half / disk - 0.5).abs() < 0.08, "wrote {:.2} of disk mode", half / disk);
+        assert_eq!(run(1 << 40), 0.0);
+    }
+
+    #[test]
+    fn pressure_moves_the_newest_blocks_out() {
+        let store = MemoryStore::default();
+        let mut ring = Ring::new(limits(30), 1 << 40, true);
+        feed(&mut ring, Some(&store), 0..1800, 34_952);
+        let before = ring.usage();
+        ring.set_ram_budget(10 << 20);
+        for job in ring.take_jobs() {
+            job.run(&store).unwrap();
+        }
+        let after = ring.usage();
+        assert!(after.ram_bytes <= 11 << 20);
+        assert_eq!(after.ram_bytes + after.disk_bytes, before.ram_bytes + before.disk_bytes);
+        assert!(ring.blocks.front().unwrap().in_ram() && !ring.blocks.back().unwrap().in_ram());
+        check(&ring.snapshot(ring.last_video_dts(), 30).unwrap(), Some(&store), 34_952);
+    }
+
+    #[test]
+    fn expired_blocks_never_reach_the_disk() {
+        let store = MemoryStore::default();
+        let mut ring = Ring::new(limits(4), 0, true);
+        let mut late = Vec::new();
+        for n in 0..3600 {
+            let data = payload(n, 34_952);
+            let key = n % 120 == 0;
+            ring.push(Packet { track: 0, key, dts: n * FRAME, composition_offset: 0, data: &data });
+            late.extend(ring.take_jobs());
+        }
+        for job in late {
+            job.run(&store).unwrap();
+        }
+        assert!(store.written.load(Ordering::Relaxed) < 20 << 20);
+    }
+
+    #[test]
+    fn snapshots_survive_eviction() {
+        let store = MemoryStore::default();
+        let mut ring = Ring::new(limits(5), 0, true);
+        feed(&mut ring, Some(&store), 0..900, 34_952);
+        let snapshot = ring.snapshot(ring.last_video_dts(), 5).unwrap();
+        feed(&mut ring, Some(&store), 900..5400, 34_952);
+        check(&snapshot, Some(&store), 34_952);
+    }
+
+    #[test]
+    fn byte_cap_wins_over_the_window() {
+        let mut ring = Ring::new(Limits { seconds: 600, max_bytes: 32 << 20 }, 0, false);
+        feed(&mut ring, None, 0..6000, 34_952);
+        assert!(ring.usage().bytes <= 40 << 20);
+    }
+
+    #[test]
+    fn audio_that_arrived_before_the_key_frame_is_found() {
+        let mut ring = Ring::new(limits(4), 0, false);
+        for n in 0..1200i64 {
+            // Audio runs 200 ms ahead of the video that was delayed by B-frames.
+            let dts = n * FRAME;
+            let audio = dts + TICKS_PER_SECOND / 5;
+            ring.push(Packet {
+                track: 1,
+                key: true,
+                dts: audio,
+                composition_offset: 0,
+                data: &[1; 40],
+            });
+            let key = n % 120 == 0;
+            ring.push(Packet { track: 0, key, dts, composition_offset: 0, data: &[0; 900] });
+        }
+        let snapshot = ring.snapshot(ring.last_video_dts(), 4).unwrap();
+        let first_audio = snapshot.samples.iter().find(|s| s.track == 1).unwrap().dts;
+        assert!(
+            first_audio <= snapshot.start,
+            "audio starts {} late",
+            first_audio - snapshot.start
+        );
+    }
+}
