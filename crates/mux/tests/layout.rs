@@ -124,3 +124,28 @@ fn every_sample_is_where_the_tables_say() {
     assert_eq!(skip, (snapshot.start - first) / TICKS_PER_AUDIO_SAMPLE);
     assert!(skip >= 1024, "the decoder has no frame to settle on");
 }
+
+#[test]
+fn reordered_frames_are_all_shown() {
+    let video = VideoFormat {
+        codec: VideoCodec::Av1,
+        width: 1920,
+        height: 1080,
+        ten_bit: false,
+        headers: vec![0x0a, 6, 0, 0, 0, 0x4a, 0, 0],
+    };
+    let mut ring = Ring::new(Limits { seconds: 10, max_bytes: u64::MAX }, 0, false);
+    // Decoding order of a key frame and two groups with three B-frames each.
+    for (n, shown) in [0, 4, 2, 1, 3, 8, 6, 5, 7].into_iter().enumerate() {
+        let dts = (n as i64 - 2) * FRAME;
+        let composition_offset = (shown * FRAME - dts) as i32;
+        ring.push(Packet { track: 0, key: n == 0, dts, composition_offset, data: &[n as u8; 50] });
+    }
+    let snapshot = ring.snapshot(ring.last_video_dts(), 10).unwrap();
+    let movie = Movie { video: &video, audio: &[], frame_ticks: FRAME, created: 0, title: "" };
+    let file = header(&movie, &snapshot).unwrap();
+    let moov = find(&file, &[b"moov"]);
+    let shown = u64::from_be_bytes(find(moov, &[b"mvhd"])[24..32].try_into().unwrap());
+    let scale = u32::from_be_bytes(find(moov, &[b"mvhd"])[20..24].try_into().unwrap());
+    assert_eq!(shown, 9 * scale as u64 / 60);
+}

@@ -141,6 +141,14 @@ impl Track<'_> {
         self.time(self.samples.len())
     }
 
+    /// When the last picture disappears. Reordered frames are shown later than
+    /// they are decoded, so this can be after [`Self::duration`].
+    fn end(&self) -> i64 {
+        let first = self.samples[0].dts;
+        let shown = self.samples.iter().map(|s| s.dts + s.composition_offset as i64 - first);
+        self.units(shown.max().unwrap_or(0)) + self.units(self.last)
+    }
+
     /// Consecutive samples that are adjacent in the file: first sample, count.
     fn chunks(&self) -> Vec<(usize, u32)> {
         let mut chunks: Vec<(usize, u32)> = Vec::new();
@@ -237,7 +245,7 @@ fn tracks<'a>(movie: &Movie<'a>, snapshot: &Snapshot) -> Option<Vec<Track<'a>>> 
 fn moov(movie: &Movie<'_>, tracks: &[Track<'_>], shift: u64, wide: bool) -> Option<Vec<u8>> {
     let created = movie.created + MP4_EPOCH;
     let shown = |t: &Track| {
-        (t.duration() - t.skip) * VIDEO_SCALE / t.scale + t.delay * VIDEO_SCALE / TICKS_PER_SECOND
+        (t.end() - t.skip) * VIDEO_SCALE / t.scale + t.delay * VIDEO_SCALE / TICKS_PER_SECOND
     };
     let longest = tracks.iter().map(shown).max()? as u64;
     let entries: Vec<_> = tracks.iter().map(|t| sample_entry(&t.kind)).collect::<Option<_>>()?;
