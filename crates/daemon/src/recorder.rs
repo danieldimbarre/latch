@@ -643,16 +643,15 @@ impl<'a> VideoThread<'a> {
                         self.shared.fail(None);
                     }
                     Err(latch_capture::Error::DeviceLost) => return Err("a GPU reiniciou".into()),
-                    Err(latch_capture::Error::OtherGpu) => {
-                        retry = Instant::now() + SEARCH;
-                        self.shared.fail(Some(OTHER_GPU.into()));
-                    }
                     // A mode change, a UAC prompt or the lock screen. The last
                     // picture is repeated until the desktop is back.
                     Err(e) => {
                         retry = Instant::now() + Duration::from_millis(200);
                         if lost.elapsed() > SEARCH {
-                            self.shared.fail(Some(format!("captura: {e}")));
+                            self.shared.fail(Some(match e {
+                                latch_capture::Error::OtherGpu => OTHER_GPU.into(),
+                                e => format!("captura: {e}"),
+                            }));
                         }
                     }
                 }
