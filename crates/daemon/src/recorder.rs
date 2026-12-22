@@ -180,6 +180,8 @@ impl Recorder {
                 shared.push(Packet { track, key: true, dts, composition_offset: 0, data });
             })
         };
+        // The monitor may have another size than last time.
+        self.shared.video.lock().unwrap().format = None;
         let audio = &self.config.audio;
         match Engine::start(&audio.tracks, audio.bitrate_kbps, self.shared.epoch, sink) {
             Ok(engine) => {
