@@ -305,9 +305,9 @@ fn save(
     if crate::store::free_space(&request.folder).is_some_and(|free| free < needed + 64 * MB) {
         return Err(format!("faltam {} MB livres no disco dos clipes", needed / MB + 64));
     }
-    let path = clip::new_path(&request.folder, &request.name);
     let store = shared.store.as_deref().map(|s| s as &dyn BlockStore);
-    clip::write(&path, &header, &snapshot, store).map_err(|e| e.to_string())?;
+    let path = clip::write(&request.folder, &request.name, &header, &snapshot, store)
+        .map_err(|e| e.to_string())?;
     log!("saved {} ({} MB) in {:.1?}", path.display(), needed / MB, started.elapsed());
     Ok(path)
 }
