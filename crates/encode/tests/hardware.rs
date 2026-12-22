@@ -2,6 +2,8 @@
 //!
 //! Set `LATCH_KEEP` to a folder to keep the clips and look at them.
 
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
 use latch_core::{
     media::{Packet, TICKS_PER_SECOND, VideoCodec},
     ring::{Limits, Ring},
@@ -13,8 +15,16 @@ use windows::Win32::{
     Graphics::{Direct3D::*, Direct3D11::*, Dxgi::*},
 };
 
+/// The encoder that Intel registers in Windows crashes when a process runs two
+/// at once. Latch never does that, so the tests take turns.
+static TURN: Mutex<()> = Mutex::new(());
+
 const FPS: u32 = 60;
 const FRAME: i64 = TICKS_PER_SECOND / FPS as i64;
+
+fn turn() -> MutexGuard<'static, ()> {
+    TURN.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 fn device() -> (u32, ID3D11Device, ID3D11DeviceContext) {
     unsafe {
@@ -124,6 +134,7 @@ fn run(backend: Backend, codec: VideoCodec, ten_bit: bool, quantiser: u16, at: &
 }
 
 fn every_codec(backend: Backend) {
+    let _turn = turn();
     let steady: Vec<_> = (0..300).collect();
     // One second of motion, eight with a frame every half second, one of motion.
     let quiet: Vec<_> = (0..60).chain((60..540).step_by(30)).chain(540..600).collect();
@@ -150,6 +161,7 @@ fn the_generic_backend_produces_playable_clips() {
 
 /// The clocks inside drivers cannot count every frame rate exactly.
 fn every_rate(backend: Backend) {
+    let _turn = turn();
     let (_, device, _) = device();
     for fps in [24, 90, 144, 165, 240] {
         let codec = VideoCodec::Hevc;
