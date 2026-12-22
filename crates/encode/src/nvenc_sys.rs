@@ -37,12 +37,14 @@ pub const PROFILE_AV1_MAIN: GUID = GUID::from_u128(0x5f2a39f5_f14e_4f95_9a9e_b76
 pub const PRESET_P4: GUID = GUID::from_u128(0x90a7b826_df06_4862_b9d2_cd6d73a08681);
 
 pub const SUCCESS: i32 = 0;
-pub const ERR_INVALID_DEVICE: i32 = 4;
 pub const ERR_DEVICE_NOT_EXIST: i32 = 5;
+pub const ERR_OUT_OF_MEMORY: i32 = 10;
+pub const ERR_UNSUPPORTED_PARAM: i32 = 12;
 pub const ERR_LOCK_BUSY: i32 = 13;
 pub const ERR_INVALID_VERSION: i32 = 15;
 pub const ERR_NEED_MORE_INPUT: i32 = 17;
 pub const ERR_ENCODER_BUSY: i32 = 18;
+pub const ERR_INCOMPATIBLE_CLIENT_KEY: i32 = 21;
 
 pub const TUNING_HIGH_QUALITY: u32 = 1;
 pub const RC_CONSTQP: u32 = 0;

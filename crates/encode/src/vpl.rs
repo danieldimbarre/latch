@@ -129,7 +129,7 @@ fn check(call: &'static str, status: i32) -> Result<(), Error> {
         // Positive values are warnings, such as "parameters were adjusted".
         0.. => Ok(()),
         ERR_DEVICE_LOST | ERR_DEVICE_FAILED | ERR_GPU_HANG => Err(Error::DeviceLost),
-        status => Err(Error::Rejected { call, status }),
+        status => Err(Error::Rejected { call, status, detail: String::new() }),
     }
 }
 
@@ -207,7 +207,8 @@ impl VplEncoder {
             "SetFrameAllocator",
             (rt.MFXVideoCORE_SetFrameAllocator)(self.session, &mut *self._allocator),
         )?;
-        let mut result = Err(Error::Rejected { call: "Query", status: ERR_UNSUPPORTED });
+        let mut result =
+            Err(Error::Rejected { call: "Query", status: ERR_UNSUPPORTED, detail: String::new() });
         for tools in LADDER {
             if tools.block_copy && settings.codec != VideoCodec::Av1 {
                 continue;

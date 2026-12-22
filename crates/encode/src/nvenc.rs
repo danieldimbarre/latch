@@ -11,7 +11,12 @@
 //! * The driver wakes nobody: each output has an event, which is polled when
 //!   the next frame arrives and only waited for when the encoder falls behind.
 
-use std::{collections::VecDeque, ffi::c_void, ptr, slice};
+use std::{
+    collections::VecDeque,
+    ffi::{CStr, c_void},
+    ptr, slice,
+    time::{Duration, Instant},
+};
 
 use latch_core::media::{TICKS_PER_SECOND, VideoCodec, VideoFormat};
 use windows::{
@@ -27,10 +32,11 @@ use crate::{Encoder, Error, Settings, Sink, input_textures, nvenc_sys::*, packag
 
 const B_FRAMES: i32 = 3;
 /// Groups of pictures that may be late by this many frames before the capture
-/// loop waits for the encoder.
-const SPARE: usize = 2;
+/// loop waits for the encoder. NVIDIA asks for at least three.
+const SPARE: usize = 3;
 /// The GPU hangs when a frame takes longer than this.
-const PATIENCE_MS: u32 = 5_000;
+const PATIENCE: Duration = Duration::from_secs(5);
+const OPEN: &str = "OpenEncodeSession";
 
 macro_rules! call {
     ($api:expr, $name:ident($($arg:expr),* $(,)?)) => {
@@ -124,7 +130,7 @@ impl NvencEncoder {
             summary: String::new(),
         };
         let status = call!(api, openEncodeSessionEx(&mut params, &mut this.session));
-        this.check("OpenEncodeSession", status)?;
+        this.check(OPEN, status)?;
         let b_frames = this.configure(settings)?;
         this.allocate(settings, b_frames as usize + 1 + SPARE)?;
         Ok(this)
@@ -136,14 +142,38 @@ impl NvencEncoder {
         }
         // SAFETY: a plain query.
         let removed = unsafe { self.device.GetDeviceRemovedReason() }.is_err();
-        if removed || matches!(status, ERR_INVALID_DEVICE | ERR_DEVICE_NOT_EXIST) {
+        if removed || status == ERR_DEVICE_NOT_EXIST {
             self.lost = true;
             return Err(Error::DeviceLost);
         }
         Err(match status {
             ERR_INVALID_VERSION => Error::RuntimeMissing("the NVIDIA driver is too old".into()),
-            status => Error::Rejected { call, status },
+            // Consumer cards allow a fixed number of encoders per PC.
+            ERR_OUT_OF_MEMORY | ERR_INCOMPATIBLE_CLIENT_KEY if call == OPEN => Error::Rejected {
+                call,
+                status,
+                detail: "probably too many recordings at the same time".into(),
+            },
+            status => Error::Rejected { call, status, detail: self.explanation() },
         })
+    }
+
+    /// The driver's own words about the last error.
+    fn explanation(&self) -> String {
+        match self.api.getLastErrorString {
+            Some(function) if !self.session.is_null() => {
+                // SAFETY: the driver returns a terminated string or null, which
+                // lives until the next call.
+                unsafe {
+                    let text = function(self.session);
+                    if text.is_null() {
+                        return String::new();
+                    }
+                    CStr::from_ptr(text).to_string_lossy().trim().into()
+                }
+            }
+            _ => String::new(),
+        }
     }
 
     unsafe fn capability(&self, codec: windows::core::GUID, which: u32) -> i32 {
@@ -162,7 +192,10 @@ impl NvencEncoder {
             (VideoCodec::H264, _) => (CODEC_H264, PROFILE_H264_HIGH),
         };
         let ten_bit = settings.ten_bit && settings.codec != VideoCodec::H264;
-        let unsupported = |call| Err(Error::Rejected { call, status: 12 });
+        let unsupported = |call| {
+            let status = ERR_UNSUPPORTED_PARAM;
+            Err(Error::Rejected { call, status, detail: String::new() })
+        };
         if (self.capability(codec, CAPS_WIDTH_MAX) as u32) < settings.width
             || (self.capability(codec, CAPS_HEIGHT_MAX) as u32) < settings.height
         {
@@ -172,7 +205,9 @@ impl NvencEncoder {
             return unsupported("ten bit");
         }
         let b_frames = self.capability(codec, CAPS_MAX_B_FRAMES).clamp(0, B_FRAMES);
-        let b_reference = b_frames > 1 && self.capability(codec, CAPS_B_REF) != 0;
+        // The answer is a set of bits, one for each way to refer to B-frames.
+        let b_reference =
+            b_frames > 1 && self.capability(codec, CAPS_B_REF) as u32 & B_REF_MIDDLE != 0;
         self.asynchronous = self.capability(codec, CAPS_ASYNC) != 0;
 
         let mut preset = PresetConfig::default();
@@ -322,7 +357,8 @@ impl NvencEncoder {
         let Some(&index) = self.running.front() else { return Ok(false) };
         let (buffer, done) = (self.outputs[index].buffer, self.outputs[index].done);
         if self.asynchronous
-            && WaitForSingleObject(done, if wait { PATIENCE_MS } else { 0 }) != WAIT_OBJECT_0
+            && WaitForSingleObject(done, if wait { PATIENCE.as_millis() as u32 } else { 0 })
+                != WAIT_OBJECT_0
         {
             if wait {
                 self.lost = true;
@@ -404,17 +440,14 @@ impl NvencEncoder {
             ..Default::default()
         };
         self.count = self.count.wrapping_add(1);
+        let start = Instant::now();
         loop {
             match call!(self.api, encodePicture(self.session, &mut picture)) {
                 ERR_NEED_MORE_INPUT => {
                     self.pending.push_back(index);
                     break;
                 }
-                ERR_ENCODER_BUSY => {
-                    if !self.collect(true, sink)? {
-                        std::thread::sleep(std::time::Duration::from_millis(1));
-                    }
-                }
+                ERR_ENCODER_BUSY if start.elapsed() < PATIENCE => self.make_room(sink)?,
                 SUCCESS => {
                     self.running.append(&mut self.pending);
                     self.running.push_back(index);
@@ -433,10 +466,23 @@ impl NvencEncoder {
         Ok(())
     }
 
+    /// Gives a busy encoder time to finish something.
+    unsafe fn make_room(&mut self, sink: Sink<'_>) -> Result<(), Error> {
+        if !self.collect(true, sink)? {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Ok(())
+    }
+
     unsafe fn drain(&mut self, sink: Sink<'_>) -> Result<(), Error> {
-        let mut end = PicParams { encodePicFlags: PIC_FLAG_EOS, ..Default::default() };
-        let status = call!(self.api, encodePicture(self.session, &mut end));
-        self.check("EncodePicture", status)?;
+        let start = Instant::now();
+        loop {
+            let mut end = PicParams { encodePicFlags: PIC_FLAG_EOS, ..Default::default() };
+            match call!(self.api, encodePicture(self.session, &mut end)) {
+                ERR_ENCODER_BUSY if start.elapsed() < PATIENCE => self.make_room(sink)?,
+                status => break self.check("EncodePicture", status)?,
+            }
+        }
         self.running.append(&mut self.pending);
         while self.collect(true, sink)? {}
         Ok(())
@@ -509,7 +555,7 @@ impl Drop for NvencEncoder {
 /// checks the rules of the interface: order, mapping and clean-up.
 #[cfg(test)]
 mod tests {
-    use std::{cell::RefCell, collections::HashMap, time::Duration};
+    use std::{cell::RefCell, collections::HashMap};
 
     use windows::{
         Win32::{
@@ -545,6 +591,9 @@ mod tests {
         /// Buffer, time, type and content.
         ready: HashMap<usize, (u64, u32, Vec<u8>)>,
         locked: Option<usize>,
+        b_reference: i32,
+        /// How often the end of the stream is refused at first.
+        busy: u32,
     }
 
     thread_local!(static DRIVER: RefCell<Driver> = RefCell::default());
@@ -610,7 +659,8 @@ mod tests {
                 CAPS_MAX_B_FRAMES => d.max_b_frames,
                 CAPS_WIDTH_MAX | CAPS_HEIGHT_MAX => 4096,
                 CAPS_ASYNC => d.asynchronous as i32,
-                CAPS_TEN_BIT | CAPS_B_REF => 1,
+                CAPS_TEN_BIT => 1,
+                CAPS_B_REF => d.b_reference,
                 other => panic!("unexpected query {other}"),
             };
             SUCCESS
@@ -706,6 +756,10 @@ mod tests {
         driver(|d| {
             if picture.encodePicFlags & PIC_FLAG_EOS != 0 {
                 assert!(picture.inputBuffer.is_null());
+                if d.busy > 0 {
+                    d.busy -= 1;
+                    return ERR_ENCODER_BUSY;
+                }
                 d.encode();
                 return SUCCESS;
             }
@@ -813,7 +867,7 @@ mod tests {
             VideoCodec::H264 => CODEC_H264,
         };
         driver(|d| {
-            *d = Driver { codec: Some(id), max_b_frames: 7, ..Default::default() };
+            *d = Driver { codec: Some(id), max_b_frames: 7, b_reference: 2, ..Default::default() };
             setup(d);
         });
         let mut encoder =
@@ -852,6 +906,34 @@ mod tests {
         assert!(packets.iter().all(|p| p.0 == p.1));
         run(VideoCodec::Hevc, |d| d.asynchronous = true);
         run(VideoCodec::H264, |d| (d.asynchronous, d.max_b_frames) = (true, 0));
+    }
+
+    #[test]
+    fn a_busy_encoder_still_finishes_the_recording() {
+        for asynchronous in [false, true] {
+            run(VideoCodec::Hevc, |d| (d.asynchronous, d.busy) = (asynchronous, 3));
+        }
+    }
+
+    #[test]
+    fn b_frames_are_only_referred_to_in_a_way_the_card_knows() {
+        for (bits, wanted) in [(0, 0), (1, 0), (2, B_REF_MIDDLE), (3, B_REF_MIDDLE), (4, 0)] {
+            run(VideoCodec::Hevc, |d| d.b_reference = bits);
+            let config = driver(|d| d.config.unwrap());
+            assert_eq!(unsafe { config.codec.hevc }.useBFramesAsRef, wanted, "{bits}");
+        }
+    }
+
+    unsafe extern "C" fn no_session(_: *mut OpenSessionParams, _: *mut *mut c_void) -> i32 {
+        ERR_OUT_OF_MEMORY
+    }
+
+    #[test]
+    fn too_many_recordings_are_named_as_such() {
+        let api = FunctionList { openEncodeSessionEx: Some(no_session), ..api() };
+        let result = unsafe { NvencEncoder::with(api, &device(), &settings(VideoCodec::Av1)) };
+        let Err(error) = result else { panic!("no session was given") };
+        assert!(error.to_string().contains("too many recordings"), "{error}");
     }
 
     #[test]
@@ -897,7 +979,14 @@ mod tests {
     #[test]
     fn every_quantiser_and_format_bit_is_set() {
         let set = |codec, id, ten_bit, quantiser| {
-            driver(|d| *d = Driver { codec: Some(id), max_b_frames: 3, ..Default::default() });
+            driver(|d| {
+                *d = Driver {
+                    codec: Some(id),
+                    max_b_frames: 3,
+                    b_reference: 2,
+                    ..Default::default()
+                }
+            });
             let settings = Settings { ten_bit, quantiser, ..settings(codec) };
             drop(unsafe { NvencEncoder::with(api(), &device(), &settings) }.unwrap());
             driver(|d| d.config).unwrap()

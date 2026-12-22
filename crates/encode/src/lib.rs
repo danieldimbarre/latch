@@ -47,6 +47,8 @@ pub enum Error {
     Rejected {
         call: &'static str,
         status: i32,
+        /// What the driver says about it, often nothing.
+        detail: String,
     },
     /// The GPU was reset or removed. The device has to be created again.
     DeviceLost,
@@ -57,7 +59,10 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::RuntimeMissing(why) => write!(f, "encoder runtime not found: {why}"),
-            Self::Rejected { call, status } => write!(f, "{call} failed with status {status}"),
+            Self::Rejected { call, status, detail } => {
+                write!(f, "{call} failed with status {status}")?;
+                if detail.is_empty() { Ok(()) } else { write!(f, ": {detail}") }
+            }
             Self::DeviceLost => write!(f, "the GPU was reset"),
             Self::Windows(e) => write!(f, "{e}"),
         }
