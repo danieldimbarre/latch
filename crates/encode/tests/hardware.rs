@@ -147,3 +147,42 @@ fn the_preferred_backend_produces_playable_clips() {
 fn the_generic_backend_produces_playable_clips() {
     every_codec(Backend::MediaFoundation);
 }
+
+/// The clocks inside drivers cannot count every frame rate exactly.
+fn every_rate(backend: Backend) {
+    let (_, device, _) = device();
+    for fps in [24, 90, 144, 165, 240] {
+        let codec = VideoCodec::Hevc;
+        let settings =
+            Settings { codec, width: 640, height: 360, fps, ten_bit: false, quantiser: 30 };
+        let mut encoder = backend.open(&device, &settings).unwrap();
+        let mut times = Vec::new();
+        let mut store = |e: latch_encode::Encoded<'_>| {
+            times.push((e.dts, e.dts + e.composition_offset as i64));
+        };
+        let frames = fps as i64 * 7;
+        let mut surface = 0;
+        for n in 0..frames {
+            // Without a free one the last picture is repeated, like in the recorder.
+            surface = encoder.free_surface().unwrap_or(surface);
+            encoder.encode(surface, n * TICKS_PER_SECOND / fps as i64, &mut store).unwrap();
+        }
+        encoder.flush(&mut store).unwrap();
+        assert_eq!(times.len() as i64, frames, "{fps}");
+        let late = times.iter().filter(|t| t.0 > t.1).count();
+        assert_eq!(late, 0, "frames at {fps} fps are shown before they are decoded");
+        assert!(times.windows(2).all(|t| t[0].0 < t[1].0), "decode times at {fps} fps");
+    }
+}
+
+#[test]
+#[ignore = "needs a supported GPU"]
+fn the_preferred_backend_keeps_time_at_every_rate() {
+    every_rate(backends(device().0)[0]);
+}
+
+#[test]
+#[ignore = "needs a supported GPU"]
+fn the_generic_backend_keeps_time_at_every_rate() {
+    every_rate(Backend::MediaFoundation);
+}

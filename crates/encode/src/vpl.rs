@@ -464,6 +464,9 @@ impl Encoder for VplEncoder {
     }
 
     fn encode(&mut self, surface: usize, pts: i64, sink: Sink<'_>) -> Result<(), Error> {
+        // The time comes back in the steps of the runtime, and the packager has
+        // to recognise it.
+        let pts = pts / TICKS_PER_STAMP * TICKS_PER_STAMP;
         let key = self.packager.submit(pts);
         self.last = Some(surface);
         // SAFETY: `submit` keeps everything alive that the runtime refers to.
