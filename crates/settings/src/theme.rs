@@ -1,124 +1,187 @@
-//! Colours and type. The blues come from the logo.
+//! Colours and type: black, and the blues that Intel uses in its own program.
 
 use std::sync::Arc;
 
 use eframe::egui::{
-    self, Color32, Context, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Stroke,
-    TextStyle, Theme, vec2,
+    self, Color32, Context, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, FontTweak,
+    Margin, Stroke, TextStyle, Theme, ThemePreference, vec2,
 };
 
-pub struct Palette {
-    pub back: Color32,
-    pub side: Color32,
-    /// The chosen page in the navigation.
-    pub chosen: Color32,
-    pub card: Color32,
-    pub well: Color32,
-    pub line: Color32,
-    pub text: Color32,
-    pub dim: Color32,
-    pub accent: Color32,
-    /// Only for what is being recorded right now.
-    pub live: Color32,
-    pub warn: Color32,
-    pub bad: Color32,
+const fn rgb(hex: u32) -> Color32 {
+    Color32::from_rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
 }
 
-const DARK: Palette = Palette {
-    back: Color32::from_rgb(0x17, 0x19, 0x1e),
-    side: Color32::from_rgb(0x11, 0x13, 0x17),
-    chosen: Color32::from_rgb(0x2b, 0x2f, 0x38),
-    card: Color32::from_rgb(0x1f, 0x22, 0x29),
-    well: Color32::from_rgb(0x2b, 0x2f, 0x38),
-    line: Color32::from_rgb(0x2e, 0x32, 0x3c),
-    text: Color32::from_rgb(0xec, 0xee, 0xf2),
-    dim: Color32::from_rgb(0xa0, 0xa7, 0xb4),
-    accent: Color32::from_rgb(0x1f, 0x6f, 0xff),
-    live: Color32::from_rgb(0x1c, 0xc4, 0xff),
-    warn: Color32::from_rgb(0xf2, 0xb5, 0x3a),
-    bad: Color32::from_rgb(0xff, 0x6b, 0x6b),
-};
+pub const BLACK: Color32 = Color32::BLACK;
+/// Controls at rest, under the mouse and pressed.
+pub const FIELD: Color32 = rgb(0x1C1C1C);
+pub const HOVER: Color32 = rgb(0x303030);
+pub const DOWN: Color32 = rgb(0x141414);
+/// An open track, and the controls on it.
+pub const BAND: Color32 = rgb(0x0E0E0E);
+const BAND_FIELD: Color32 = rgb(0x242424);
+const BAND_HOVER: Color32 = rgb(0x383838);
+/// The part of a slider that is not filled.
+pub const RAIL: Color32 = rgb(0x5C5C5C);
+/// The empty part of a sound meter.
+pub const WELL: Color32 = rgb(0x2E2E2E);
+/// Between two settings.
+pub const LINE: Color32 = rgb(0x1F1F1F);
+/// Between the page and what stays in place around it.
+pub const EDGE: Color32 = rgb(0x2A2A2A);
+/// Around lists and text fields.
+pub const STROKE: Color32 = rgb(0x444444);
+/// Around a switch that is off.
+pub const OUTLINE: Color32 = rgb(0x8A8A8A);
+pub const TEXT: Color32 = rgb(0xF2F2F2);
+/// Choices that are not taken.
+pub const SOFT: Color32 = rgb(0xC8C8C8);
+pub const DIM: Color32 = rgb(0xA6A6A6);
+/// Fills that carry white text.
+pub const BLUE: Color32 = rgb(0x0068B5);
+pub const BLUE_HOVER: Color32 = rgb(0x0054AE);
+pub const BLUE_DOWN: Color32 = rgb(0x00438B);
+/// Thin details: where you are, and what is live or focused.
+pub const ACCENT: Color32 = rgb(0x00A3F6);
+pub const BRIGHT: Color32 = rgb(0x00C7FD);
+pub const WARN: Color32 = rgb(0xF2B13C);
+pub const BAD: Color32 = rgb(0xFF5A52);
 
-const LIGHT: Palette = Palette {
-    back: Color32::from_rgb(0xf4, 0xf5, 0xf8),
-    side: Color32::from_rgb(0xe9, 0xeb, 0xf0),
-    chosen: Color32::from_rgb(0xff, 0xff, 0xff),
-    card: Color32::from_rgb(0xff, 0xff, 0xff),
-    well: Color32::from_rgb(0xe3, 0xe6, 0xed),
-    line: Color32::from_rgb(0xdb, 0xde, 0xe6),
-    text: Color32::from_rgb(0x19, 0x1c, 0x22),
-    dim: Color32::from_rgb(0x58, 0x5f, 0x6d),
-    accent: Color32::from_rgb(0x0b, 0x5c, 0xf5),
-    live: Color32::from_rgb(0x00, 0x8f, 0xd3),
-    warn: Color32::from_rgb(0x96, 0x5c, 0x00),
-    bad: Color32::from_rgb(0xc2, 0x26, 0x26),
-};
+pub const RADIUS: CornerRadius = CornerRadius::same(4);
 
-impl Palette {
-    pub fn of(ui: &egui::Ui) -> &'static Self {
-        if ui.visuals().dark_mode { &DARK } else { &LIGHT }
-    }
+const STRONG: &str = "strong";
+const DISPLAY: &str = "display";
+const DISPLAY_STRONG: &str = "display strong";
+const ICONS: &str = "icons";
+
+pub fn text(size: f32) -> FontId {
+    FontId::proportional(size)
+}
+
+pub fn strong(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name(STRONG.into()))
+}
+
+/// The cut of the typeface for large words.
+pub fn display(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name(DISPLAY.into()))
+}
+
+pub fn display_strong(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name(DISPLAY_STRONG.into()))
+}
+
+pub fn icon(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name(ICONS.into()))
+}
+
+/// Lets the controls inside of `ui` stand out from an open track.
+pub fn on_band(ui: &mut egui::Ui) {
+    let widgets = &mut ui.visuals_mut().widgets;
+    widgets.inactive.bg_fill = BAND_FIELD;
+    widgets.hovered.bg_fill = BAND_HOVER;
 }
 
 pub fn apply(ctx: &Context) {
     fonts(ctx);
-    ctx.set_theme(egui::ThemePreference::System);
-    for (theme, p) in [(Theme::Dark, &DARK), (Theme::Light, &LIGHT)] {
-        ctx.style_mut_of(theme, |style| {
-            let size = |size| FontId::new(size, FontFamily::Proportional);
-            style.text_styles = [
-                (TextStyle::Small, size(12.5)),
-                (TextStyle::Body, size(14.5)),
-                (TextStyle::Button, size(14.5)),
-                (TextStyle::Heading, size(22.0)),
-                (TextStyle::Monospace, FontId::monospace(13.5)),
-            ]
-            .into();
-            style.spacing.item_spacing = vec2(8.0, 8.0);
-            style.spacing.button_padding = vec2(12.0, 6.0);
-            style.spacing.interact_size = vec2(40.0, 30.0);
-            style.spacing.slider_width = 170.0;
+    ctx.set_theme(ThemePreference::Dark);
+    ctx.style_mut_of(Theme::Dark, |style| {
+        style.text_styles = [
+            (TextStyle::Small, text(14.0)),
+            (TextStyle::Body, text(17.0)),
+            (TextStyle::Button, text(17.0)),
+            (TextStyle::Heading, display_strong(28.0)),
+            (TextStyle::Monospace, FontId::monospace(14.0)),
+        ]
+        .into();
+        style.animation_time = 0.12;
+        style.spacing.item_spacing = vec2(12.0, 0.0);
+        style.spacing.interact_size = vec2(40.0, 40.0);
+        style.spacing.menu_margin = Margin::same(4);
+        let bar = &mut style.spacing.scroll;
+        *bar = egui::style::ScrollStyle::floating();
+        (bar.floating_width, bar.bar_width, bar.bar_outer_margin) = (4.0, 8.0, 8.0);
+        style.interaction.selectable_labels = false;
 
-            let v = &mut style.visuals;
-            v.panel_fill = p.back;
-            v.window_fill = p.card;
-            v.window_stroke = Stroke::new(1.0, p.line);
-            v.extreme_bg_color = p.well;
-            v.selection.bg_fill = p.accent;
-            v.selection.stroke = Stroke::new(1.0, Color32::WHITE);
-            v.slider_trailing_fill = true;
-            let widgets = &mut v.widgets;
-            widgets.noninteractive.fg_stroke.color = p.text;
-            widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.line);
-            for w in [
-                &mut widgets.inactive,
-                &mut widgets.hovered,
-                &mut widgets.active,
-                &mut widgets.open,
-            ] {
-                w.corner_radius = CornerRadius::same(7);
-                w.fg_stroke = Stroke::new(1.5, p.text);
-                w.bg_fill = p.well;
-                w.weak_bg_fill = p.well;
-                w.bg_stroke = Stroke::NONE;
-                w.expansion = 0.0;
-            }
-            // A keyboard user has to see where the focus is.
-            for w in [&mut widgets.hovered, &mut widgets.active, &mut widgets.open] {
-                w.bg_stroke = Stroke::new(1.0, p.accent);
-            }
-        });
-    }
+        let v = &mut style.visuals;
+        v.panel_fill = BLACK;
+        v.window_fill = FIELD;
+        v.window_stroke = Stroke::new(1.0, STROKE);
+        v.window_corner_radius = RADIUS;
+        v.menu_corner_radius = RADIUS;
+        v.popup_shadow = egui::Shadow::NONE;
+        v.extreme_bg_color = FIELD;
+        v.weak_text_color = Some(DIM);
+        v.disabled_alpha = 0.4;
+        v.selection.bg_fill = BLUE;
+        v.selection.stroke = Stroke::new(1.0, TEXT);
+        v.text_cursor.stroke = Stroke::new(1.5, BRIGHT);
+        let widgets = &mut v.widgets;
+        widgets.noninteractive.fg_stroke.color = TEXT;
+        widgets.noninteractive.bg_stroke = Stroke::new(1.0, LINE);
+        for (w, fill) in [
+            (&mut widgets.inactive, FIELD),
+            (&mut widgets.hovered, HOVER),
+            (&mut widgets.active, DOWN),
+            (&mut widgets.open, HOVER),
+        ] {
+            w.corner_radius = RADIUS;
+            w.fg_stroke = Stroke::new(1.5, TEXT);
+            w.bg_fill = fill;
+            w.weak_bg_fill = fill;
+            w.bg_stroke = Stroke::NONE;
+            w.expansion = 0.0;
+        }
+    });
 }
 
-/// The font of Windows, so that the window does not look foreign. The fonts of
-/// egui stay behind it for the symbols it lacks.
+/// The typeface sits low in its line. This puts capitals into the middle.
+const LIFT: f32 = -0.1;
+
+/// The variable font of Windows 11, or the older one of Windows 10. The fonts
+/// of egui stay behind them for symbols they lack.
 fn fonts(ctx: &Context) {
-    let mut fonts = FontDefinitions::default();
     let windows = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into());
-    if let Ok(data) = std::fs::read(format!(r"{windows}\Fonts\segoeui.ttf")) {
-        fonts.font_data.insert("segoe".into(), Arc::new(FontData::from_owned(data)));
-        fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "segoe".into());
+    let read = |name: &str| std::fs::read(format!(r"{windows}\Fonts\{name}")).ok();
+    let mut fonts = FontDefinitions::default();
+    let fallback = fonts.families[&FontFamily::Proportional].clone();
+    let mut add = |family: FontFamily, name: &str, data: FontData, rest: &[String]| {
+        fonts.font_data.insert(name.into(), Arc::new(data));
+        let list = std::iter::once(name.to_string()).chain(rest.iter().cloned()).collect();
+        fonts.families.insert(family, list);
+    };
+    let named = |name: &str| FontFamily::Name(name.into());
+    if let Some(file) = read("SegUIVar.ttf") {
+        let file: &'static [u8] = file.leak();
+        // Weight and optical size. The large cut is narrower and finer.
+        for (family, name, weight, size) in [
+            (FontFamily::Proportional, "text", 400.0, 12.0),
+            (named(STRONG), STRONG, 600.0, 12.0),
+            (named(DISPLAY), DISPLAY, 400.0, 36.0),
+            (named(DISPLAY_STRONG), DISPLAY_STRONG, 600.0, 36.0),
+        ] {
+            let coords =
+                egui::epaint::text::VariationCoords::new([(b"wght", weight), (b"opsz", size)]);
+            let tweak = FontTweak { coords, y_offset_factor: LIFT, ..Default::default() };
+            add(family, name, FontData::from_static(file).tweak(tweak), &fallback);
+        }
+    } else {
+        for (families, name, file) in [
+            ([FontFamily::Proportional, named(DISPLAY)], "text", "segoeui.ttf"),
+            ([named(STRONG), named(DISPLAY_STRONG)], STRONG, "seguisb.ttf"),
+        ] {
+            let Some(file) = read(file) else { continue };
+            for family in families {
+                add(family, name, FontData::from_owned(file.clone()), &fallback);
+            }
+        }
+    }
+    let symbols = read("SegoeIcons.ttf").or_else(|| read("segmdl2.ttf"));
+    if let Some(file) = symbols {
+        add(FontFamily::Name(ICONS.into()), ICONS, FontData::from_owned(file), &fallback);
+    }
+    // A family without a font would panic when it is used.
+    for name in [STRONG, DISPLAY, DISPLAY_STRONG, ICONS] {
+        fonts.families.entry(named(name)).or_insert_with(|| fallback.clone());
     }
     ctx.set_fonts(fonts);
 }

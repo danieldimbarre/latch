@@ -1472,6 +1472,7 @@ version = "0.1.0"
 dependencies = [
  "eframe",
  "latch-core",
+ "raw-window-handle",
  "windows 0.101.0",
  "winresource",
 ]

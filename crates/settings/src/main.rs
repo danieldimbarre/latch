@@ -4,26 +4,32 @@
 #![windows_subsystem = "windows"]
 
 mod app;
+mod audio;
+mod chrome;
 mod client;
 mod folder;
+mod length;
+mod motion;
 mod pages;
 mod theme;
 mod widgets;
 
-/// The daemon looks for this title to bring an open window to the front.
+use eframe::egui;
+
+/// The daemon looks for this title to bring an open window to the front. It is
+/// not drawn, but the taskbar and screen readers use it.
 const TITLE: &str = "Configurações do Latch";
 
-pub const LOGO: &[u8] = include_bytes!("../../../assets/latch-128.png");
+/// Only for the taskbar.
+const ICON: &[u8] = include_bytes!("../../../assets/latch-128.png");
 
 fn main() -> eframe::Result {
     let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([900.0, 640.0])
-        .with_min_inner_size([760.0, 520.0]);
-    if let Ok(icon) = eframe::icon_data::from_png_bytes(LOGO) {
+        .with_inner_size([1080.0, 728.0])
+        .with_min_inner_size([920.0, 560.0]);
+    if let Ok(icon) = eframe::icon_data::from_png_bytes(ICON) {
         viewport = viewport.with_icon(icon);
     }
     let options = eframe::NativeOptions { viewport, centered: true, ..Default::default() };
-    eframe::run_native(TITLE, options, Box::new(|cc| Ok(Box::new(app::App::new(&cc.egui_ctx)))))
+    eframe::run_native(TITLE, options, Box::new(|cc| Ok(Box::new(app::App::new(cc)))))
 }
-
-use eframe::egui;

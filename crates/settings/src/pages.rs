@@ -1,606 +1,477 @@
-//! The pages of the window.
+//! The pages of the window. Each one opens with a sentence that says what
+//! Latch does now, and the control that changes it. What few people need is
+//! behind "Avançado".
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use eframe::egui::{
-    self, Align, ComboBox, DragValue, Key, Layout, RichText, Slider, TextEdit, Ui, vec2,
-};
+use eframe::egui::{self, CursorIcon, Key, Sense, Ui, WidgetInfo, pos2, vec2};
 use latch_core::{
-    config::{BufferMode, Codec, Quality, RecordWhen, Source, Track},
+    config::{BufferMode, Codec, Config, Quality, RecordWhen},
     hotkey::Hotkey,
-    ipc::{Request, State, Status},
+    ipc::{Request, State},
 };
 
 use crate::{
     app::{App, Folder, Link},
-    theme::Palette,
-    widgets::{card, heading, line, meter, note, primary, ring, row, segments, toggle},
+    audio, length,
+    motion::{QUICK, follow_bool},
+    theme::{DIM, TEXT, WARN, strong, text},
+    widgets::{
+        Field, HEIGHT, Kind, Look, Moved, Pressed, Row, Slider, amount, begin_page, button,
+        button_width, end_page, field, fold, headline, link, list, note, segments, sentence,
+        slider, tiles, typed,
+    },
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Page {
-    Home,
-    Recording,
-    Buffer,
+    Replay,
+    Video,
     Audio,
-    Clips,
-    System,
+    General,
 }
 
 impl Page {
-    pub const ALL: [Self; 6] =
-        [Self::Home, Self::Recording, Self::Buffer, Self::Audio, Self::Clips, Self::System];
+    pub const ALL: [Self; 4] = [Self::Replay, Self::Video, Self::Audio, Self::General];
 
     pub fn title(self) -> &'static str {
         match self {
-            Self::Home => "Início",
-            Self::Recording => "Gravação",
-            Self::Buffer => "Buffer",
+            Self::Replay => "Replay",
+            Self::Video => "Vídeo",
             Self::Audio => "Áudio",
-            Self::Clips => "Clipes e atalhos",
-            Self::System => "Sistema",
+            Self::General => "Geral",
         }
     }
+
+    /// Whether changes on this page wait for "Aplicar".
+    pub fn waits(self, used: &Config, draft: &Config) -> bool {
+        waits(used, draft, |to, from| match self {
+            Self::Replay => {
+                to.buffer.clone_from(&from.buffer);
+                to.save.clone_from(&from.save);
+            }
+            Self::Video => {
+                (to.capture, to.video) = (from.capture.clone(), from.video.clone());
+            }
+            Self::Audio => to.audio.clone_from(&from.audio),
+            Self::General => to.behaviour.clone_from(&from.behaviour),
+        })
+    }
+}
+
+/// Whether the part of the draft that `take` copies needs a new recording.
+pub fn waits(used: &Config, draft: &Config, take: impl FnOnce(&mut Config, &Config)) -> bool {
+    let mut one = used.clone();
+    take(&mut one, draft);
+    used.restarts_recording(&one)
 }
 
 pub fn show(app: &mut App, ui: &mut Ui) {
     // Taken out for the time of the call, so that a page can change the draft
     // while it reads what the daemon said.
     let Link::Online(state) = std::mem::replace(&mut app.link, Link::Connecting) else { return };
-    heading(ui, app.page.title());
+    begin_page(ui);
     match app.page {
-        Page::Home => home(app, ui, &state),
-        Page::Recording => recording(app, ui, &state),
-        Page::Buffer => buffer(app, ui, &state),
-        Page::Audio => audio(app, ui, &state),
-        Page::Clips => clips(app, ui, &state),
-        Page::System => system(app, ui, &state),
+        Page::Replay => replay(app, ui, &state),
+        Page::Video => video(app, ui, &state),
+        Page::Audio => audio::show(app, ui, &state),
+        Page::General => general(app, ui, &state),
     }
+    end_page(ui);
     app.link = Link::Online(state);
 }
 
-fn clock(seconds: u32) -> String {
+pub fn clock(seconds: u32) -> String {
     match seconds / 3600 {
-        0 => format!("{:02}:{:02}", seconds / 60, seconds % 60),
+        0 => format!("{}:{:02}", seconds / 60, seconds % 60),
         hours => format!("{hours}:{:02}:{:02}", seconds / 60 % 60, seconds % 60),
     }
 }
 
-/// With the decimal comma of Portuguese.
-fn decimal(value: f64, digits: usize) -> String {
-    format!("{value:.digits$}").replace('.', ",")
-}
-
+/// With the decimal comma of Portuguese, and only if there is something after it.
 fn size(mb: f64) -> String {
-    if mb < 1000.0 { format!("{mb:.0} MB") } else { format!("{} GB", decimal(mb / 1024.0, 1)) }
+    let gb = mb / 1024.0;
+    if gb < 0.995 {
+        format!("{mb:.0} MB")
+    } else if (gb - gb.round()).abs() < 0.05 {
+        format!("{gb:.0} GB")
+    } else {
+        format!("{gb:.1} GB").replace('.', ",")
+    }
 }
 
-fn home(app: &mut App, ui: &mut Ui, state: &State) {
-    let p = Palette::of(ui);
-    let (config, status) = (&state.config, &state.status);
-    card(ui, |ui| {
-        ui.horizontal(|ui| {
-            let total = config.buffer.seconds;
-            let share = status.buffered_seconds as f32 / total as f32;
-            let active = status.recording;
-            let filled = clock(status.buffered_seconds.min(total));
-            ring(ui, 190.0, share, active, &filled, &format!("de {}", clock(total)));
-            ui.add_space(22.0);
-            ui.vertical(|ui| {
-                ui.add_space(8.0);
-                let (color, text) = match status {
-                    Status { error: Some(_), .. } => (p.bad, "Com problema"),
-                    Status { paused: true, .. } => (p.warn, "Pausado"),
-                    Status { recording: true, .. } => (p.live, "Gravando"),
-                    _ => (p.dim, "Aguardando"),
-                };
-                ui.label(RichText::new(text).size(20.0).color(color));
-                if let Some(e) = &status.error {
-                    note(ui, p.bad, e);
-                }
-                ui.add_space(6.0);
-                egui::Grid::new("numbers").num_columns(4).spacing(vec2(18.0, 6.0)).show(ui, |ui| {
-                    let mut number = |name: &str, value: String| {
-                        ui.colored_label(p.dim, name);
-                        ui.label(value);
-                    };
-                    number(
-                        "Bitrate",
-                        format!("{} Mbps", decimal(status.bitrate_kbps as f64 / 1e3, 1)),
-                    );
-                    number("Na memória", size(status.ram_mb as f64));
-                    ui.end_row();
-                    let mut number = |name: &str, value: String| {
-                        ui.colored_label(p.dim, name);
-                        ui.label(value);
-                    };
-                    number("Gravado no SSD", size(status.written_mb as f64));
-                    number("No disco", size(status.disk_mb as f64));
-                    ui.end_row();
-                });
-                ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    let ready = status.buffered_seconds > 0;
-                    ui.add_enabled_ui(ready, |ui| {
-                        if primary(ui, "Salvar clipe").clicked() {
-                            app.send(Request::Save { seconds: None });
-                        }
-                        if ui.button("Últimos 30 s").clicked() {
-                            app.send(Request::Save { seconds: Some(30) });
-                        }
-                    });
-                    let label = if status.paused { "Continuar" } else { "Pausar" };
-                    if ui.button(label).clicked() {
-                        app.send(Request::SetPaused(!status.paused));
-                    }
-                });
-            });
-        });
-    });
-    ui.add_space(6.0);
-    card(ui, |ui| {
-        let tracks = config.audio.tracks.iter().enumerate().filter(|t| t.1.enabled);
-        for (i, track) in tracks {
-            ui.horizontal(|ui| {
-                ui.allocate_ui_with_layout(
-                    vec2(150.0, 20.0),
-                    Layout::left_to_right(Align::Center),
-                    |ui| {
-                        ui.set_width(150.0);
-                        ui.add(egui::Label::new(&track.name).truncate());
-                    },
-                );
-                let peak = status.levels.get(i).copied().unwrap_or(0.0);
-                meter(ui, ui.available_width(), peak);
-            });
-        }
-        if config.audio.tracks.iter().all(|t| !t.enabled) {
-            ui.colored_label(p.dim, "Nenhuma faixa de áudio está ligada.");
-        }
-    });
-    ui.add_space(6.0);
-    card(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.set_width(ui.available_width() - 130.0);
-                ui.spacing_mut().item_spacing.y = 2.0;
-                let name = |clip: &String| {
-                    Path::new(clip).file_name().map(|n| n.to_string_lossy().into_owned())
-                };
-                let last = status.last_clip.as_ref().and_then(name);
-                let text = last.unwrap_or_else(|| "Nenhum clipe salvo nesta sessão".into());
-                ui.add(egui::Label::new(text).truncate());
-                let folder = RichText::new(&state.clip_folder).small().color(p.dim);
-                ui.add(egui::Label::new(folder).truncate());
-            });
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("Abrir pasta").clicked() {
-                    let _ =
-                        std::process::Command::new("explorer.exe").arg(&state.clip_folder).spawn();
-                }
-            });
+/// Reads "1,5 GB", "512 MB" or a number, which are gigabytes if it is small.
+fn read_size(words: &str) -> Option<u32> {
+    let words = words.trim().to_lowercase().replace(',', ".");
+    let end = words.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(words.len());
+    let number: f64 = words[..end].parse().ok()?;
+    let mb = match words[end..].trim() {
+        "gb" | "g" => number * 1024.0,
+        "mb" | "m" => number,
+        "" if number < 128.0 => number * 1024.0,
+        "" => number,
+        _ => return None,
+    };
+    (mb >= 1.0).then_some(mb.min(256.0 * 1024.0).round() as u32)
+}
+
+/// Megabytes at which the sliders for memory rest.
+const AMOUNTS: [u32; 14] =
+    [128, 256, 512, 1024, 1536, 2048, 3072, 4096, 6144, 8192, 12288, 16384, 32768, 65536];
+
+fn megabytes(ui: &mut Ui, row: Row, name: &str, value: &mut u32) {
+    row.show(ui, |ui| {
+        ui.push_id(name, |ui| {
+            let words = size(*value as f64);
+            amount(ui, name, value, &AMOUNTS, &words, read_size);
         });
     });
 }
 
-fn recording(app: &mut App, ui: &mut Ui, state: &State) {
-    let capture = &mut app.draft.capture;
-    card(ui, |ui| {
-        row(ui, "Monitor", "", |ui| {
-            let name = |id: &str| {
-                let found = state.monitors.iter().find(|m| m.id == id);
-                found.map_or_else(
-                    || id.to_string(),
-                    |m| format!("{} ({}×{})", m.name, m.width, m.height),
-                )
-            };
-            let chosen = if capture.monitor.is_empty() {
-                "Principal".to_string()
-            } else {
-                name(&capture.monitor)
-            };
-            ComboBox::from_id_salt("monitor").width(260.0).selected_text(chosen).show_ui(
+fn replay(app: &mut App, ui: &mut Ui, state: &State) {
+    let used = state.config.clone();
+    duration(app, ui, state);
+    hotkey(app, ui, state, 0, "Atalho para salvar", "");
+
+    let draft = &app.draft;
+    let of_buffer = |take: fn(&mut Config, &Config)| waits(&used, draft, take);
+    let folder_waits = of_buffer(|to, from| to.save.dir.clone_from(&from.save.dir));
+    let mode_waits = of_buffer(|to, from| to.buffer.mode = from.buffer.mode);
+    let ram_waits = of_buffer(|to, from| to.buffer.ram_mb = from.buffer.ram_mb);
+    let free_waits = of_buffer(|to, from| to.buffer.keep_free_mb = from.buffer.keep_free_mb);
+    let max_waits = of_buffer(|to, from| to.buffer.max_mb = from.buffer.max_mb);
+    let place_waits = of_buffer(|to, from| to.buffer.dir.clone_from(&from.buffer.dir));
+
+    let mut pick = None;
+    let own = &app.draft.save.dir;
+    let folder = if own.as_os_str().is_empty() { state.clip_folder.clone() } else { shown(own) };
+    Row::new("Pasta dos clipes", "").waits(folder_waits).show(ui, |ui| {
+        let width = ui.available_width() - 12.0 - button_width(ui, "Abrir");
+        ui.allocate_ui(vec2(width, HEIGHT), |ui| {
+            let pressed = field(
                 ui,
-                |ui| {
-                    ui.selectable_value(&mut capture.monitor, String::new(), "Principal");
-                    for m in &state.monitors {
-                        ui.selectable_value(&mut capture.monitor, m.id.clone(), name(&m.id));
-                    }
+                Field {
+                    label: "Pasta dos clipes",
+                    value: &folder,
+                    empty: "",
+                    action: "Alterar",
+                    extra: "",
+                    active: false,
                 },
             );
-        });
-        line(ui);
-        row(ui, "Quadros por segundo", "", |ui| {
-            let options =
-                [(30, "30", true), (60, "60", true), (90, "90", true), (120, "120", true)];
-            segments(ui, &mut capture.fps, &options);
-        });
-        line(ui);
-        row(ui, "Mostrar o cursor", "", |ui| {
-            toggle(ui, &mut capture.cursor, "Mostrar o cursor");
-        });
-        line(ui);
-        row(
-            ui,
-            "Pular quadros repetidos",
-            "Usa menos processador com a tela parada. Desligue se o seu editor de vídeo não lidar \
-             bem com taxa de quadros variável.",
-            |ui| {
-                toggle(ui, &mut capture.skip_static, "Pular quadros repetidos");
-            },
-        );
-    });
-    ui.add_space(6.0);
-    let video = &mut app.draft.video;
-    card(ui, |ui| {
-        row(
-            ui,
-            "Codec",
-            "AV1 tem a melhor imagem por megabyte. H.264 abre em qualquer lugar.",
-            |ui| {
-                // An empty list means that the daemon could not find out.
-                let has = |c| state.codecs.is_empty() || state.codecs.contains(&c);
-                let options = [
-                    (Codec::Av1, "AV1", has(Codec::Av1)),
-                    (Codec::Hevc, "HEVC", has(Codec::Hevc)),
-                    (Codec::H264, "H.264", has(Codec::H264)),
-                ];
-                segments(ui, &mut video.codec, &options);
-            },
-        );
-        line(ui);
-        row(ui, "Qualidade", "Mais qualidade, arquivos maiores.", |ui| {
-            let options = [
-                (Quality::Economy, "Leve", true),
-                (Quality::Balanced, "Média", true),
-                (Quality::High, "Alta", true),
-                (Quality::Maximum, "Máxima", true),
-            ];
-            segments(ui, &mut video.quality, &options);
-        });
-        line(ui);
-        let ten = video.codec != Codec::H264;
-        row(ui, "Cor de 10 bits", "Degradês mais suaves. Indisponível em H.264.", |ui| {
-            ui.add_enabled_ui(ten, |ui| toggle(ui, &mut video.ten_bit, "Cor de 10 bits"));
-        });
-        video.ten_bit &= ten;
-    });
-}
-
-fn buffer(app: &mut App, ui: &mut Ui, state: &State) {
-    let p = Palette::of(ui);
-    let buffer = &mut app.draft.buffer;
-    card(ui, |ui| {
-        row(ui, "Duração do replay", "", |ui| {
-            let mut minutes = buffer.seconds as f64 / 60.0;
-            let drag = DragValue::new(&mut minutes)
-                .range(0.5..=240.0)
-                .speed(0.25)
-                .custom_formatter(|v, _| decimal(v, (v.fract() != 0.0) as usize))
-                .custom_parser(|text| text.replace(',', ".").parse().ok())
-                .suffix(" min");
-            if ui.add(drag).changed() {
-                buffer.seconds = (minutes * 60.0).round() as u32;
+            if pressed == Pressed::Main {
+                pick = Some(Folder::Clips);
             }
-            let mut preset = buffer.seconds;
-            let options =
-                [(300, "5", true), (600, "10", true), (1200, "20", true), (1800, "30", true)];
-            segments(ui, &mut preset, &options);
-            buffer.seconds = preset;
         });
-        line(ui);
-        row(ui, "Onde guardar", "", |ui| {
-            let options = [
-                (BufferMode::Ram, "Memória", true),
-                (BufferMode::Hybrid, "Misto", true),
-                (BufferMode::Disk, "Disco", true),
-            ];
-            segments(ui, &mut buffer.mode, &options);
-        });
-        note(
-            ui,
-            p.dim,
-            match buffer.mode {
-                BufferMode::Ram => {
-                    "Tudo na memória. Nada é escrito no SSD até você salvar, mas o jogo tem menos RAM."
-                }
-                BufferMode::Hybrid => {
-                    "Usa a memória que sobra e completa com o SSD. Quando um jogo precisa de RAM, o \
-                     Latch devolve a parte dele."
-                }
-                BufferMode::Disk => "Tudo no SSD. Usa poucos megabytes de memória.",
-            },
-        );
-        if buffer.mode == BufferMode::Hybrid {
-            line(ui);
-            row(ui, "Memória para o replay", "O máximo que o buffer pode ocupar.", |ui| {
-                megabytes(ui, &mut buffer.ram_mb, 64..=8192);
-            });
-            line(ui);
-            row(ui, "Deixar livre para jogos", "Abaixo disso o buffer encolhe.", |ui| {
-                megabytes(ui, &mut buffer.keep_free_mb, 512..=16384);
-            });
+        ui.add_space(12.0);
+        if button(ui, Kind::Normal, "Abrir").clicked() {
+            let _ = std::process::Command::new("explorer.exe").arg(&folder).spawn();
         }
-        line(ui);
-        row(
-            ui,
-            "Tamanho máximo",
-            "Se a imagem ficar pesada demais, o replay fica mais curto em vez de passar disto.",
-            |ui| megabytes(ui, &mut buffer.max_mb, 256..=65536),
-        );
     });
-    ui.add_space(6.0);
-    let mut open = false;
-    if buffer.mode != BufferMode::Ram {
-        card(ui, |ui| {
-            let hint = if buffer.dir.as_os_str().is_empty() {
-                "Na pasta dos clipes".into()
-            } else {
-                buffer.dir.display().to_string()
-            };
-            let mut reset = false;
-            row(ui, "Pasta do arquivo temporário", &hint, |ui| {
-                open = ui.button("Escolher…").clicked();
-                reset =
-                    !buffer.dir.as_os_str().is_empty() && ui.button("Usar a dos clipes").clicked();
+    Row::new("Uma pasta para cada jogo", "").toggle(ui, &mut app.draft.save.game_folders);
+
+    let buffer = &mut app.draft.buffer;
+    let hint = match buffer.mode {
+        BufferMode::Ram => "Não escreve no SSD, mas sobra menos para os jogos.",
+        BufferMode::Hybrid => "Usa a memória que sobra e completa com o SSD.",
+        BufferMode::Disk => "Quase não usa memória e escreve no SSD o tempo todo.",
+    };
+    Row::new("Onde guardar enquanto grava", hint).waits(mode_waits).show(ui, |ui| {
+        let options = [
+            (BufferMode::Ram, "Memória"),
+            (BufferMode::Hybrid, "Misto"),
+            (BufferMode::Disk, "SSD"),
+        ];
+        segments(ui, &mut buffer.mode, &options, |_| true);
+    });
+    fold(ui, "Limites de memória e pasta temporária", |ui| {
+        ui.add_enabled_ui(buffer.mode == BufferMode::Hybrid, |ui| {
+            let row = Row::new("Memória máxima", "O replay nunca usa mais do que isto.");
+            megabytes(ui, row.waits(ram_waits), "Memória máxima", &mut buffer.ram_mb);
+            let row =
+                Row::new("Memória livre para jogos", "Se sobrar menos, o replay cede a dele.");
+            let row = row.waits(free_waits);
+            megabytes(ui, row, "Memória livre para jogos", &mut buffer.keep_free_mb);
+        });
+        let row = Row::new("Tamanho máximo do replay", "Ao chegar aqui, o replay fica mais curto.");
+        megabytes(ui, row.waits(max_waits), "Tamanho máximo do replay", &mut buffer.max_mb);
+        ui.add_enabled_ui(buffer.mode != BufferMode::Ram, |ui| {
+            Row::new("Pasta temporária", "").waits(place_waits).show(ui, |ui| {
+                let own = !buffer.dir.as_os_str().is_empty();
+                let pressed = field(
+                    ui,
+                    Field {
+                        label: "Pasta temporária",
+                        value: &if own { shown(&buffer.dir) } else { "Junto dos clipes".into() },
+                        empty: "",
+                        action: "Alterar",
+                        extra: if own { "Restaurar" } else { "" },
+                        active: false,
+                    },
+                );
+                match pressed {
+                    Pressed::Main => pick = Some(Folder::Buffer),
+                    Pressed::Extra => buffer.dir = PathBuf::new(),
+                    Pressed::Nothing => {}
+                }
             });
-            if reset {
-                buffer.dir = PathBuf::new();
-            }
         });
-        ui.add_space(6.0);
+    });
+    if let Some(folder) = pick {
+        app.pick(ui.ctx(), folder);
     }
-    if open {
-        app.pick(ui.ctx(), Folder::Buffer);
-    }
-    estimate(ui, app, state);
 }
 
-fn megabytes(ui: &mut Ui, value: &mut u32, range: std::ops::RangeInclusive<u32>) {
-    let slider = Slider::new(value, range)
-        .logarithmic(true)
-        .step_by(64.0)
-        .custom_formatter(|v, _| size(v))
-        .custom_parser(|text| {
-            let text = text.to_lowercase().replace(',', ".");
-            let number: f64 = text.trim_end_matches(|c: char| !c.is_ascii_digit()).parse().ok()?;
-            Some(if text.contains('g') { number * 1024.0 } else { number })
-        });
-    ui.add(slider);
+fn shown(path: &std::path::Path) -> String {
+    path.display().to_string()
 }
 
-/// What the settings mean for memory and SSD, from the bitrate measured now. An
-/// estimate for a game that is not running would be a guess.
-fn estimate(ui: &mut Ui, app: &App, state: &State) {
-    let p = Palette::of(ui);
-    let rate = state.status.bitrate_kbps as f64;
-    if rate <= 0.0 {
+/// The length: a sentence whose end can be typed, a slider and what it costs.
+fn duration(app: &mut App, ui: &mut Ui, state: &State) {
+    let seconds = app.draft.buffer.seconds;
+    let (article, value) = length::words(seconds);
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::hover());
+    let lead = sentence(ui, &[(&format!("Guardar {article} "), false)]);
+    let left = rect.left() + lead.size().x;
+    let whole = format!("Guardar {article} {value}");
+    response.widget_info(|| WidgetInfo::labeled(egui::Role::Heading, true, &whole));
+    ui.painter().galley(rect.min, lead, DIM);
+    let width = sentence(ui, &[(&value, true)]).size().x;
+    let place = egui::Rect::from_min_size(pos2(left, rect.top()), vec2(width, 52.0));
+    let id = ui.scope_id().with("length");
+    if let Some(words) = typed(ui, id, place, Look::Large, &value, "Duração do replay")
+        && let Some(new) = length::parse(&words)
+    {
+        app.draft.buffer.seconds = new;
+    }
+    ui.add_space(20.0);
+    let ticks: Vec<f32> = length::STOPS.iter().map(|s| length::place(s.0)).collect();
+    let rail = ui.available_rect_before_wrap().x_range();
+    let moved = slider(
+        ui,
+        Slider {
+            label: "Duração do replay em segundos",
+            value: seconds as f64,
+            place: length::place(seconds),
+            width: ui.available_width(),
+            handle: vec2(12.0, 32.0),
+            ticks: &ticks,
+        },
+    );
+    match moved {
+        Some(Moved::To(place)) => app.draft.buffer.seconds = length::at(place),
+        Some(Moved::Step(up)) => app.draft.buffer.seconds = length::step(seconds, up),
+        None => {}
+    }
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
+    for ((stop, name), tick) in length::STOPS.iter().zip(&ticks) {
+        let chosen = *stop == seconds;
+        let font = if chosen { strong(16.0) } else { text(16.0) };
+        let words = ui.painter().layout_no_wrap((*name).into(), font, TEXT);
+        let half = words.size().x / 2.0;
+        let x = egui::lerp(rail, *tick).clamp(row.left() + half, row.right() - half);
+        let area = egui::Rect::from_center_size(pos2(x, row.center().y), vec2(72.0, 40.0));
+        let area = area.intersect(row.expand2(vec2(8.0, 4.0)));
+        let response = ui.interact(area, id.with(name), Sense::click());
+        response.widget_info(|| WidgetInfo::selected(egui::Role::RadioButton, true, chosen, *name));
+        if response.clicked() {
+            app.draft.buffer.seconds = *stop;
+        }
+        let near = chosen || response.hovered() || response.has_focus();
+        let near = follow_bool(ui.ctx(), response.id.with("hover"), near, QUICK);
+        let at = pos2(x - half, row.center().y - words.size().y / 2.0);
+        ui.painter().galley_with_override_text_color(at, words, DIM.lerp_to_gamma(TEXT, near));
+        response.on_hover_cursor(CursorIcon::PointingHand);
+    }
+    ui.add_space(10.0);
+    cost(app, ui, state);
+    ui.add_space(20.0);
+}
+
+/// What the replay takes up at its full length, measured on what is held now.
+fn cost(app: &mut App, ui: &mut Ui, state: &State) {
+    let (used, status) = (&state.config, &state.status);
+    let buffer = &mut app.draft.buffer;
+    // The first minute says too little, and another quality nothing at all.
+    let known = status.buffered_seconds >= 60.min(used.buffer.seconds)
+        && status.bitrate_kbps > 0
+        && (&used.capture, &used.video) == (&app.draft.capture, &app.draft.video);
+    let per_second = status.bitrate_kbps as f64 * 1000.0 / 8.0 / (1024.0 * 1024.0);
+    let total = per_second * buffer.seconds as f64;
+    if known && total > buffer.max_mb as f64 {
+        let fits = length::name(((buffer.max_mb as f64 / per_second) as u32 / 60).max(1) * 60);
+        let limit = size(buffer.max_mb as f64);
+        let words = format!("No limite de {limit} cabem cerca de {fits}.");
+        let rect = note(ui, WARN, &words);
+        // Some room, because games are heavier than a desktop.
+        let enough = AMOUNTS.into_iter().find(|a| *a as f64 >= total * 1.2);
+        let enough = enough.unwrap_or(AMOUNTS[AMOUNTS.len() - 1]);
+        let at = pos2(rect.right() + 12.0, rect.center().y);
+        if link(ui, at, 14.0, &format!("Aumentar para {}", size(enough as f64))).clicked() {
+            buffer.max_mb = enough;
+        }
         return;
     }
-    let buffer = &app.draft.buffer;
-    let needed = rate / 8.0 * buffer.seconds as f64 / 1024.0;
-    let total = needed.min(buffer.max_mb as f64);
-    let ram = match buffer.mode {
-        BufferMode::Ram => total,
-        BufferMode::Disk => 0.0,
-        BufferMode::Hybrid => total.min(buffer.ram_mb as f64),
-    };
-    card(ui, |ui| {
-        ui.label(format!("Com o bitrate de agora, {} Mbps", decimal(rate / 1e3, 1)));
-        ui.add_space(2.0);
-        let hourly = rate / 8.0 * 3600.0 / 1024.0 * (1.0 - ram / total.max(1.0));
-        note(
-            ui,
-            p.dim,
-            format!(
-                "O replay completo ocupa {}: {} na memória e {} no disco. O SSD recebe {} por hora.",
-                size(total),
-                size(ram),
-                size(total - ram),
-                size(hourly)
-            ),
-        );
-        if needed > total {
-            let fits = clock((total / needed * buffer.seconds as f64) as u32);
-            note(
-                ui,
-                p.warn,
-                format!("O tamanho máximo só comporta {fits}. Aumente-o ou reduza a qualidade."),
-            );
+    let held = match buffer.mode {
+        BufferMode::Ram => " na memória".into(),
+        BufferMode::Disk => " no SSD".into(),
+        BufferMode::Hybrid if total <= buffer.ram_mb as f64 => " na memória".into(),
+        BufferMode::Hybrid => {
+            format!(": {} na memória e o resto no SSD", size(buffer.ram_mb as f64))
         }
-        note(ui, p.dim, "Jogos com muito movimento usam bem mais que a área de trabalho.");
-    });
+    };
+    // A still desktop says nothing about a game.
+    let more = if status.bitrate_kbps < 8_000 { " Jogos ocupam mais." } else { "" };
+    let before = length::name(used.buffer.seconds);
+    let total = size(total);
+    let words = match (known, buffer.seconds != used.buffer.seconds) {
+        (true, false) => format!("No ritmo de agora, ocupa cerca de {total}{held}.{more}"),
+        (true, true) => {
+            format!("Em uso agora: {before}. Com a mudança, ocupa cerca de {total}.{more}")
+        }
+        (false, true) => format!("Em uso agora: {before}."),
+        (false, false) => String::new(),
+    };
+    note(ui, DIM, &words);
 }
 
-fn audio(app: &mut App, ui: &mut Ui, state: &State) {
-    let p = Palette::of(ui);
-    let audio = &mut app.draft.audio;
-    note(
+/// The usual frame rates, and the one in the configuration if it is another.
+fn rates(fps: u32) -> Vec<(u32, String)> {
+    let mut rates = vec![30, 60, 90, 120];
+    if !rates.contains(&fps) {
+        rates.push(fps);
+        rates.sort_unstable();
+    }
+    rates.into_iter().map(|r| (r, r.to_string())).collect()
+}
+
+fn video(app: &mut App, ui: &mut Ui, state: &State) {
+    let used = state.config.clone();
+    let of_video = |take: fn(&mut Config, &Config)| waits(&used, &app.draft, take);
+    let fps_waits = of_video(|to, from| to.capture.fps = from.capture.fps);
+    let monitor_waits = of_video(|to, from| to.capture.monitor.clone_from(&from.capture.monitor));
+    let cursor_waits = of_video(|to, from| to.capture.cursor = from.capture.cursor);
+    let codec_waits = of_video(|to, from| to.video.codec = from.video.codec);
+    let ten_waits = of_video(|to, from| to.video.ten_bit = from.video.ten_bit);
+    let skip_waits = of_video(|to, from| to.capture.skip_static = from.capture.skip_static);
+
+    let (capture, video) = (&mut app.draft.capture, &mut app.draft.video);
+    let quality = match video.quality {
+        Quality::Economy => "leve",
+        Quality::Balanced => "média",
+        Quality::High => "alta",
+        Quality::Maximum => "máxima",
+    };
+    let fps = format!("{} fps", capture.fps);
+    headline(
         ui,
-        p.dim,
-        "Cada item vira uma faixa separada no vídeo. A maioria dos players toca só a primeira.",
+        &[("Gravar em qualidade ", false), (quality, true), (", a ", false), (&fps, true)],
     );
-    let mut remove = None;
-    let same = state.config.audio.tracks.len() == audio.tracks.len();
-    for (i, track) in audio.tracks.iter_mut().enumerate() {
-        card(ui, |ui| {
-            ui.push_id(i, |ui| {
-                ui.horizontal(|ui| {
-                    toggle(ui, &mut track.enabled, &format!("Gravar a faixa {}", track.name));
-                    let name =
-                        TextEdit::singleline(&mut track.name).desired_width(150.0).char_limit(40);
-                    ui.add(name.margin(egui::Margin::symmetric(8, 6)));
-                    source(ui, &mut track.source, state);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button("Remover").clicked() {
-                            remove = Some(i);
-                        }
-                    });
-                });
-                ui.horizontal(|ui| {
-                    ui.add_space(50.0);
-                    let mut percent = track.gain * 100.0;
-                    let slider =
-                        Slider::new(&mut percent, 0.0..=200.0).suffix(" %").max_decimals(0);
-                    if ui.add(slider).on_hover_text("Volume da faixa").changed() {
-                        track.gain = percent / 100.0;
-                    }
-                    let peak = state.status.levels.get(i).copied().filter(|_| same).unwrap_or(0.0);
-                    meter(ui, ui.available_width(), peak);
-                });
-            });
-        });
-    }
-    if let Some(i) = remove {
-        audio.tracks.remove(i);
-    }
-    ui.horizontal(|ui| {
-        if audio.tracks.len() < 8 && ui.button("Adicionar faixa").clicked() {
-            let source = Source::App { app: String::new() };
-            audio.tracks.push(Track {
-                name: "Nova faixa".into(),
-                source,
-                enabled: true,
-                gain: 1.0,
-            });
-        }
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let options =
-                [(96, "96", true), (128, "128", true), (160, "160", true), (192, "192", true)];
-            segments(ui, &mut audio.bitrate_kbps, &options);
-            ui.colored_label(p.dim, "kbps por faixa");
-        });
-    });
-    let on = || audio.tracks.iter().filter(|t| t.enabled).map(|t| &t.source);
-    let twice = on().any(|desktop| {
-        let Source::Desktop { except } = desktop else { return false };
-        on().any(|s| matches!(s, Source::App { app } if !app.is_empty() && !app.eq_ignore_ascii_case(except)))
-    });
-    if twice {
-        note(
-            ui,
-            p.warn,
-            "A faixa do desktop também contém um aplicativo que já tem faixa própria. Escolha-o como exceção para não duplicar.",
-        );
-    }
-}
+    ui.add_space(20.0);
+    let options = [
+        (Quality::Economy, "Leve", "Menor arquivo"),
+        (Quality::Balanced, "Média", "Boa para enviar"),
+        (Quality::High, "Alta", "Boa para editar"),
+        (Quality::Maximum, "Máxima", "Maior arquivo"),
+    ];
+    tiles(ui, &mut video.quality, &options);
+    ui.add_space(12.0);
+    note(ui, DIM, "A qualidade muda o tamanho do vídeo. O peso no jogo é praticamente o mesmo.");
+    ui.add_space(20.0);
 
-fn source(ui: &mut Ui, source: &mut Source, state: &State) {
-    let kind = match source {
-        Source::Mix => "Todas as faixas",
-        Source::Microphone { .. } => "Microfone",
-        Source::App { .. } => "Um aplicativo",
-        Source::Desktop { .. } => "Desktop",
-    };
-    ComboBox::from_id_salt("kind").width(130.0).selected_text(kind).show_ui(ui, |ui| {
-        let options = [
-            (Source::Mix, "Todas as faixas"),
-            (Source::Microphone { device: String::new() }, "Microfone"),
-            (Source::App { app: String::new() }, "Um aplicativo"),
-            (Source::Desktop { except: String::new() }, "Desktop"),
-        ];
-        for (option, text) in options {
-            let same = std::mem::discriminant(source) == std::mem::discriminant(&option);
-            if ui.selectable_label(same, text).clicked() && !same {
-                *source = option;
-            }
+    Row::new("Quadros por segundo", "").waits(fps_waits).show(ui, |ui| {
+        let rates = rates(capture.fps);
+        let options: Vec<_> = rates.iter().map(|r| (r.0, r.1.as_str())).collect();
+        segments(ui, &mut capture.fps, &options, |_| true);
+    });
+    Row::new("Monitor", "").waits(monitor_waits).show(ui, |ui| {
+        let main = state.monitors.iter().find(|m| m.primary);
+        let main = main
+            .map_or("Principal".to_string(), |m| format!("Principal, {} × {}", m.width, m.height));
+        let mut items = vec![(main, capture.monitor.is_empty())];
+        for m in &state.monitors {
+            let name = format!("{}, {} × {}", m.name, m.width, m.height);
+            items.push((name, m.id == capture.monitor));
+        }
+        let shown = items.iter().find(|i| i.1).map_or("Desconectado", |i| i.0.as_str());
+        match list(ui, "Monitor", shown, &items) {
+            Some(0) => capture.monitor.clear(),
+            Some(i) => capture.monitor.clone_from(&state.monitors[i - 1].id),
+            None => {}
         }
     });
-    let width = (ui.available_width() - 100.0).clamp(120.0, 210.0);
-    match source {
-        Source::Mix => {}
-        Source::Microphone { device } => {
-            let name = |id: &str| {
-                let found = state.microphones.iter().find(|d| d.id == id);
-                found.map_or("Desconectado".to_string(), |d| d.name.clone())
-            };
-            let chosen = if device.is_empty() { "Padrão do Windows".into() } else { name(device) };
-            let combo = ComboBox::from_id_salt("device").width(width).truncate();
-            combo.selected_text(chosen).show_ui(ui, |ui| {
-                ui.selectable_value(device, String::new(), "Padrão do Windows");
-                for d in &state.microphones {
-                    ui.selectable_value(device, d.id.clone(), &d.name);
-                }
-            });
-        }
-        Source::App { app } => program(ui, app, "Escolha o aplicativo", None, width, state),
-        Source::Desktop { except } => {
-            program(ui, except, "Sem exceção", Some("Sem exceção"), width, state)
-        }
-    }
-}
-
-/// A list of programs with sound, and a field for one that is not running.
-fn program(
-    ui: &mut Ui,
-    app: &mut String,
-    empty: &str,
-    none: Option<&str>,
-    width: f32,
-    state: &State,
-) {
-    let chosen = match (app.is_empty(), none) {
-        (true, _) => empty.to_string(),
-        (false, Some(_)) => format!("exceto {app}"),
-        (false, None) => app.clone(),
-    };
-    ComboBox::from_id_salt("app").width(width).truncate().selected_text(chosen).show_ui(ui, |ui| {
-        if let Some(none) = none {
-            ui.selectable_value(app, String::new(), none);
-        }
-        for name in &state.audio_apps {
-            ui.selectable_value(app, name.clone(), name);
-        }
-        ui.separator();
-        ui.add(TextEdit::singleline(app).hint_text("programa.exe").desired_width(width - 20.0));
-    });
-}
-
-fn clips(app: &mut App, ui: &mut Ui, state: &State) {
-    let mut open = false;
-    let save = &mut app.draft.save;
-    card(ui, |ui| {
-        let folder = if save.dir.as_os_str().is_empty() {
-            state.clip_folder.clone()
-        } else {
-            save.dir.display().to_string()
+    Row::new("Mostrar o cursor", "").waits(cursor_waits).toggle(ui, &mut capture.cursor);
+    fold(ui, "Codec, cor de 10 bits e quadros repetidos", |ui| {
+        let hint = match video.codec {
+            Codec::Av1 => "A melhor imagem por megabyte.",
+            Codec::Hevc => "Quase igual ao AV1, com arquivos maiores.",
+            Codec::H264 => "Abre em qualquer programa, com arquivos bem maiores.",
         };
-        row(ui, "Pasta dos clipes", &folder, |ui| open = ui.button("Escolher…").clicked());
-        line(ui);
-        row(ui, "Uma pasta para cada jogo", "", |ui| {
-            toggle(ui, &mut save.game_folders, "Uma pasta para cada jogo");
+        Row::new("Codec", hint).waits(codec_waits).show(ui, |ui| {
+            let options = [(Codec::Av1, "AV1"), (Codec::Hevc, "HEVC"), (Codec::H264, "H.264")];
+            // An empty list means that the daemon could not find out.
+            let possible = |c| state.codecs.is_empty() || state.codecs.contains(&c);
+            segments(ui, &mut video.codec, &options, possible);
         });
-        line(ui);
-        row(ui, "Som ao salvar", "", |ui| {
-            toggle(ui, &mut save.sound, "Som ao salvar");
+        let ten = video.codec != Codec::H264;
+        video.ten_bit &= ten;
+        let hint = if ten { "Degradês mais suaves." } else { "Não existe em H.264." };
+        ui.add_enabled_ui(ten, |ui| {
+            Row::new("Cor de 10 bits", hint).waits(ten_waits).toggle(ui, &mut video.ten_bit);
         });
+        let hint = "Gasta menos com a tela parada. Desligue se o seu editor não aceitar taxa de \
+                    quadros variável.";
+        let row = Row::new("Pular quadros repetidos", hint).waits(skip_waits);
+        row.toggle(ui, &mut capture.skip_static);
     });
-    if open {
-        app.pick(ui.ctx(), Folder::Clips);
-    }
-    ui.add_space(6.0);
-    card(ui, |ui| {
-        let names =
-            ["Salvar o replay inteiro", "Salvar os últimos 30 segundos", "Pausar ou continuar"];
-        for (i, name) in names.into_iter().enumerate() {
-            if i > 0 {
-                line(ui);
+}
+
+fn general(app: &mut App, ui: &mut Ui, state: &State) {
+    let behaviour = &mut app.draft.behaviour;
+    let when = match behaviour.record {
+        RecordWhen::Always => "o tempo todo",
+        RecordWhen::Fullscreen => "só com jogo em tela cheia",
+    };
+    headline(ui, &[("Gravar ", false), (when, true)]);
+    ui.add_space(20.0);
+    let options = [
+        (RecordWhen::Always, "Sempre", "Jogos, programas e área de trabalho"),
+        (RecordWhen::Fullscreen, "Só em jogos", "Fica em espera até um jogo cobrir o monitor"),
+    ];
+    tiles(ui, &mut behaviour.record, &options);
+    ui.add_space(20.0);
+    Row::new("Iniciar com o Windows", "Só o ícone na bandeja, sem abrir janela.")
+        .toggle(ui, &mut behaviour.autostart);
+    Row::new("Som ao salvar", "").toggle(ui, &mut app.draft.save.sound);
+    hotkey(app, ui, state, 1, "Salvar só os últimos 30 segundos", "");
+    hotkey(app, ui, state, 2, "Pausar ou continuar", "");
+    let hint = "Para a gravação e apaga o que está guardado.";
+    Row::new("Encerrar o gravador", hint).show(ui, |ui| {
+        let asked = app.quit_asked.is_some_and(|at| at.elapsed().as_secs_f32() < 3.0);
+        if button(ui, Kind::Normal, if asked { "Confirmar" } else { "Encerrar" }).clicked() {
+            if asked {
+                app.send(Request::Quit);
+                app.quit_asked = None;
+            } else {
+                app.quit_asked = Some(std::time::Instant::now());
             }
-            hotkey(app, ui, i, name);
+        }
+        if asked {
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs(3));
         }
     });
 }
 
-fn hotkey(app: &mut App, ui: &mut Ui, index: usize, name: &str) {
-    let p = Palette::of(ui);
-    let capturing = app.capturing == Some(index);
-    let keys = &mut app.draft.hotkeys;
-    let text = match index {
-        0 => &mut keys.save,
-        1 => &mut keys.save_short,
-        _ => &mut keys.toggle,
-    };
-    if capturing {
+/// "Alt+X" with room to breathe.
+pub fn spaced(shortcut: &str) -> String {
+    shortcut.replace('+', " + ")
+}
+
+fn hotkey(app: &mut App, ui: &mut Ui, state: &State, index: usize, name: &str, hint: &str) {
+    let waiting = app.capturing == Some(index);
+    let shortcuts = &mut app.draft.hotkeys;
+    let all = [&mut shortcuts.save, &mut shortcuts.save_short, &mut shortcuts.toggle];
+    if waiting {
         for event in ui.input(|i| i.events.clone()) {
             let egui::Event::Key { key, pressed: true, modifiers: m, .. } = event else { continue };
             app.capturing = None;
@@ -609,66 +480,81 @@ fn hotkey(app: &mut App, ui: &mut Ui, index: usize, name: &str) {
             }
             let prefix = [(m.ctrl, "Ctrl+"), (m.alt, "Alt+"), (m.shift, "Shift+")];
             let prefix: String = prefix.iter().filter(|m| m.0).map(|m| m.1).collect();
-            // A key without a name in Windows keeps the old hotkey.
+            // A key without a name in Windows keeps the old shortcut.
             if let Some(new) = Hotkey::parse(&format!("{prefix}{}", key.name())) {
-                *text = new.to_string();
+                *all[index] = new.to_string();
             }
             break;
         }
     }
-    let risky = Hotkey::parse(text).is_some_and(Hotkey::is_risky);
-    let hint = if risky { "Fácil de apertar sem querer. Combine com Ctrl ou Alt." } else { "" };
-    row(ui, name, hint, |ui| {
-        let label = match (capturing, text.is_empty()) {
-            (true, _) => "Pressione as teclas…",
-            (false, true) => "Definir",
-            (false, false) => text.as_str(),
-        };
-        let mut button = egui::Button::new(label).min_size(vec2(150.0, 30.0));
-        if capturing {
-            button = button.stroke(egui::Stroke::new(1.5, p.live));
-        }
-        if ui.add(button).clicked() {
-            app.capturing = if capturing { None } else { Some(index) };
-        }
-        if !text.is_empty() && !capturing && ui.button("Limpar").clicked() {
-            text.clear();
+    let twice = !all[index].is_empty() && all.iter().filter(|s| **s == all[index]).count() > 1;
+    let shortcut = &mut *all[index];
+    let risky = Hotkey::parse(shortcut).is_some_and(Hotkey::is_risky);
+    let taken = state.status.taken.contains(shortcut);
+    let hint = if twice {
+        "O mesmo atalho está em outra ação do Latch."
+    } else if taken {
+        "Outro programa já usa esse atalho."
+    } else if risky {
+        "Fácil de apertar sem querer. Combine com Ctrl ou Alt."
+    } else {
+        hint
+    };
+    Row::new(name, hint).warns(twice || taken || risky).show(ui, |ui| {
+        let pressed = field(
+            ui,
+            Field {
+                label: name,
+                value: &if waiting { String::new() } else { spaced(shortcut) },
+                empty: if waiting { "Aperte as teclas. Esc cancela." } else { "Sem atalho" },
+                action: match (waiting, shortcut.is_empty()) {
+                    (true, true) => "",
+                    (true, false) => "Remover",
+                    (false, true) => "Definir",
+                    (false, false) => "Alterar",
+                },
+                extra: "",
+                active: waiting,
+            },
+        );
+        if pressed == Pressed::Main {
+            if waiting {
+                shortcut.clear();
+            }
+            app.capturing = if waiting { None } else { Some(index) };
+        } else if waiting && ui.input(|i| i.pointer.any_click()) {
+            app.capturing = None;
         }
     });
 }
 
-fn system(app: &mut App, ui: &mut Ui, state: &State) {
-    let p = Palette::of(ui);
-    let behaviour = &mut app.draft.behaviour;
-    card(ui, |ui| {
-        row(ui, "Iniciar com o Windows", "Só o ícone na bandeja, sem abrir janela.", |ui| {
-            toggle(ui, &mut behaviour.autostart, "Iniciar com o Windows");
-        });
-        line(ui);
-        row(
-            ui,
-            "Quando gravar",
-            "Em tela cheia, o Latch dorme até um jogo cobrir o monitor.",
-            |ui| {
-                let options = [
-                    (RecordWhen::Always, "Sempre", true),
-                    (RecordWhen::Fullscreen, "Em tela cheia", true),
-                ];
-                segments(ui, &mut behaviour.record, &options);
-            },
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sizes_can_be_read_and_typed() {
+        for (mb, words) in [(512, "512 MB"), (1024, "1 GB"), (1536, "1,5 GB"), (6144, "6 GB")] {
+            assert_eq!(size(mb as f64), words);
+            assert_eq!(read_size(words), Some(mb));
+        }
+        assert_eq!(
+            (read_size("2"), read_size("700"), read_size("1.5g")),
+            (Some(2048), Some(700), Some(1536))
         );
-    });
-    ui.add_space(6.0);
-    card(ui, |ui| {
-        let encoder = &state.status.encoder;
-        ui.label("Codificador em uso");
-        note(ui, p.dim, if encoder.is_empty() { "Nenhum no momento" } else { encoder });
-        line(ui);
-        row(ui, "Encerrar o Latch", "Para a gravação e descarta o buffer.", |ui| {
-            if ui.button("Encerrar").clicked() {
-                app.send(Request::Quit);
-            }
-        });
-    });
-    note(ui, p.dim, format!("Latch {}", env!("CARGO_PKG_VERSION")));
+        for words in ["", "muito", "0", "3 TB"] {
+            assert_eq!(read_size(words), None, "{words}");
+        }
+    }
+
+    #[test]
+    fn only_the_page_with_the_change_is_marked() {
+        let used = Config::default();
+        let mut draft = used.clone();
+        draft.video.quality = Quality::Maximum;
+        draft.behaviour.record = RecordWhen::Fullscreen;
+        draft.audio.tracks[0].gain = 0.5;
+        let marked: Vec<_> = Page::ALL.into_iter().filter(|p| p.waits(&used, &draft)).collect();
+        assert_eq!(marked, [Page::Video]);
+    }
 }
