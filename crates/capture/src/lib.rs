@@ -44,6 +44,9 @@ pub enum Error {
     Interrupted,
     /// The GPU was reset or removed. The device has to be created again.
     DeviceLost,
+    /// A laptop with two GPUs runs this program on the one that the monitor is
+    /// not connected to. Only the settings of Windows can change that.
+    OtherGpu,
     Windows(windows::core::Error),
 }
 
@@ -53,6 +56,7 @@ impl fmt::Display for Error {
             Self::NoMonitor => write!(f, "no monitor is connected"),
             Self::Interrupted => write!(f, "the desktop is not available"),
             Self::DeviceLost => write!(f, "the GPU was reset"),
+            Self::OtherGpu => write!(f, "Windows runs this program on another GPU"),
             Self::Windows(e) => write!(f, "{e}"),
         }
     }
@@ -70,6 +74,7 @@ impl From<windows::core::Error> for Error {
             DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_RESET | DXGI_ERROR_DEVICE_HUNG => {
                 Self::DeviceLost
             }
+            DXGI_ERROR_UNSUPPORTED => Self::OtherGpu,
             DXGI_ERROR_ACCESS_LOST
             | DXGI_ERROR_ACCESS_DENIED
             | DXGI_ERROR_SESSION_DISCONNECTED

@@ -45,6 +45,9 @@ const PATIENCE: Duration = Duration::from_millis(100);
 const SEARCH: Duration = Duration::from_secs(5);
 /// Seconds after which everything that only the start needed is loaded.
 const SETTLED: i64 = 10;
+/// What helps when a laptop starts Latch on the wrong GPU.
+const OTHER_GPU: &str = "o Windows abriu o Latch na outra placa de vídeo. Em Configurações, \
+    Tela, Elementos gráficos, escolha economia de energia para o Latch";
 /// Blocks of one megabyte that may wait for the disk.
 const BACKLOG: usize = 8;
 
@@ -637,6 +640,10 @@ impl<'a> VideoThread<'a> {
                         self.shared.fail(None);
                     }
                     Err(latch_capture::Error::DeviceLost) => return Err("a GPU reiniciou".into()),
+                    Err(latch_capture::Error::OtherGpu) => {
+                        retry = Instant::now() + SEARCH;
+                        self.shared.fail(Some(OTHER_GPU.into()));
+                    }
                     // A mode change, a UAC prompt or the lock screen. The last
                     // picture is repeated until the desktop is back.
                     Err(e) => {
