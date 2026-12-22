@@ -123,6 +123,9 @@ impl Backend {
         device: &ID3D11Device,
         settings: &Settings,
     ) -> Result<Box<dyn Encoder>, Error> {
+        // No GPU makes ten bit H.264 that players accept.
+        let ten_bit = settings.ten_bit && settings.codec != VideoCodec::H264;
+        let settings = &Settings { ten_bit, ..*settings };
         Ok(match self {
             Self::Vpl => Box::new(vpl::VplEncoder::new(device, settings)?),
             Self::Nvenc => Box::new(nvenc::NvencEncoder::new(device, settings)?),
