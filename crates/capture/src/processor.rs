@@ -39,6 +39,39 @@ fn fit(from: (u32, u32), to: (u32, u32)) -> RECT {
     RECT { left: x as i32, top: y as i32, right: (x + w) as i32, bottom: (y + h) as i32 }
 }
 
+/// The part of a picture of size `size` that stays visible when it is drawn
+/// into `to`, and where that part lands. Drivers refuse a rectangle that hangs
+/// over the edge of the output, and a cursor does that all the time.
+fn clip(size: (i32, i32), to: RECT, bounds: RECT) -> Option<(RECT, RECT)> {
+    let seen = RECT {
+        left: to.left.max(bounds.left),
+        top: to.top.max(bounds.top),
+        right: to.right.min(bounds.right),
+        bottom: to.bottom.min(bounds.bottom),
+    };
+    if seen.left >= seen.right || seen.top >= seen.bottom {
+        return None;
+    }
+    let part = |v: i32, start: i32, end: i32, size: i32| {
+        ((v - start) as f64 * size as f64 / (end - start) as f64).round() as i32
+    };
+    let x = |v| part(v, to.left, to.right, size.0);
+    let y = |v| part(v, to.top, to.bottom, size.1);
+    let from = RECT {
+        left: x(seen.left).min(size.0 - 1),
+        top: y(seen.top).min(size.1 - 1),
+        right: x(seen.right),
+        bottom: y(seen.bottom),
+    };
+    // At least one pixel, however far the cursor is scaled up.
+    let from = RECT {
+        right: from.right.max(from.left + 1),
+        bottom: from.bottom.max(from.top + 1),
+        ..from
+    };
+    Some((from, seen))
+}
+
 impl Processor {
     /// Prepares conversion from a desktop of size `from` into `surfaces`. Its
     /// picture needs `turns` quarter turns clockwise to stand upright.
@@ -160,12 +193,17 @@ impl Processor {
             let y = |v: i32| self.area.top + (v as f64 * self.scale.1).round() as i32;
             let to =
                 RECT { left: x(at.left), top: y(at.top), right: x(at.right), bottom: y(at.bottom) };
-            // SAFETY: stream 1 exists because the processor blends.
-            unsafe {
-                self.context.VideoProcessorSetStreamDestRect(&self.processor, 1, true, Some(&to));
-                self.context.VideoProcessorSetStreamAlpha(&self.processor, 1, true, 1.0);
+            let size = (at.right - at.left, at.bottom - at.top);
+            if let Some((from, to)) = clip(size, to, self.area) {
+                let (context, processor) = (&self.context, &self.processor);
+                // SAFETY: stream 1 exists because the processor blends.
+                unsafe {
+                    context.VideoProcessorSetStreamSourceRect(processor, 1, true, Some(&from));
+                    context.VideoProcessorSetStreamDestRect(processor, 1, true, Some(&to));
+                    context.VideoProcessorSetStreamAlpha(processor, 1, true, 1.0);
+                }
+                streams.push(stream(view));
             }
-            streams.push(stream(view));
         }
         // SAFETY: views stay alive until the call returns, then get released.
         unsafe {
@@ -194,6 +232,26 @@ mod tests {
         assert_eq!(r((1920, 1200), (1920, 1080)), (96, 0, 1824, 1080));
         assert_eq!(r((1280, 720), (2560, 1440)), (0, 0, 2560, 1440));
         assert_eq!(r((1024, 768), (1920, 1080)), (240, 0, 1680, 1080));
+    }
+
+    #[test]
+    fn a_cursor_is_clipped_to_the_picture() {
+        let rect = |(left, top, right, bottom)| RECT { left, top, right, bottom };
+        let numbers = |r: RECT| (r.left, r.top, r.right, r.bottom);
+        // The desktop lands in the middle of the output, with bars beside it.
+        let area = rect((240, 0, 1680, 1080));
+        let clip = |to| clip((32, 32), rect(to), area).map(|(a, b)| (numbers(a), numbers(b)));
+        assert_eq!(clip((300, 9, 332, 41)), Some(((0, 0, 32, 32), (300, 9, 332, 41))));
+        assert_eq!(clip((230, -8, 262, 24)), Some(((10, 8, 32, 32), (240, 0, 262, 24))));
+        assert_eq!(
+            clip((1664, 1072, 1680, 1088)),
+            Some(((0, 0, 32, 16), (1664, 1072, 1680, 1080)))
+        );
+        assert_eq!(clip((1679, 0, 1711, 32)), Some(((0, 0, 1, 32), (1679, 0, 1680, 32))));
+        assert_eq!(clip((1680, 0, 1712, 32)), None);
+        assert_eq!(clip((200, -40, 232, -8)), None);
+        // Scaled up so far that less than a pixel of the cursor is left.
+        assert_eq!(clip((-1040, 0, 241, 1280)).map(|c| c.0), Some((31, 0, 32, 27)));
     }
 
     /// Creates a texture. Without `bind` the CPU can read it.
@@ -303,6 +361,20 @@ mod tests {
         for (value, wanted) in points.iter().zip([16u8, 235, 126, 16]) {
             assert!(value.abs_diff(wanted) <= 3, "{points:?}");
         }
+        // A cursor that hangs over an edge shows the part that is left.
+        let hang = |x: i32, y: i32| {
+            let area = RECT { left: x, top: y, right: x + 32, bottom: y + 32 };
+            let cursor = Some((processor.input(&shape).unwrap(), area));
+            processor.convert(processor.input(&desktop).unwrap(), cursor, 0)
+        };
+        hang(-20, -8).unwrap();
+        let points = [luma(4, 10), luma(20, 10)];
+        assert!(points[0].abs_diff(126) <= 3 && points[1] == 16, "{points:?}");
+        hang(630, 350).unwrap();
+        let points = [luma(636, 356), luma(620, 356)];
+        assert!(points[0].abs_diff(235) <= 3 && points[1] == 16, "{points:?}");
+        hang(640, 100).unwrap();
+        hang(-32, -32).unwrap();
         // The next frame without a cursor must not show the old one.
         processor.convert(processor.input(&desktop).unwrap(), None, 0).unwrap();
         assert_eq!(luma(108, 116), 16);
