@@ -6,8 +6,12 @@ use windows::{
     Win32::Graphics::{
         Direct3D11::{ID3D11Device, ID3D11Texture2D},
         Dxgi::{
-            Common::DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
-            IDXGIOutput5, IDXGIOutputDuplication, IDXGIResource,
+            Common::{
+                DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_MODE_ROTATION_ROTATE90,
+                DXGI_MODE_ROTATION_ROTATE180, DXGI_MODE_ROTATION_ROTATE270,
+            },
+            DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIOutput5, IDXGIOutputDuplication,
+            IDXGIResource,
         },
     },
     core::Interface,
@@ -50,9 +54,16 @@ impl Duplication {
             // Asking for eight bit makes Windows convert HDR desktops.
             output.DuplicateOutput1(&target.device, 0, &[DXGI_FORMAT_B8G8R8A8_UNORM])?
         };
-        let mode = unsafe { duplication.GetDesc() }.ModeDesc;
-        let from = (mode.Width, mode.Height);
-        let processor = Processor::new(&target.device, &target.context, from, to, surfaces)?;
+        // The picture of a rotated monitor arrives as the panel scans it, but
+        // the cursor in the coordinates of the desktop.
+        let turns = match unsafe { duplication.GetDesc() }.Rotation {
+            DXGI_MODE_ROTATION_ROTATE90 => 1,
+            DXGI_MODE_ROTATION_ROTATE180 => 2,
+            DXGI_MODE_ROTATION_ROTATE270 => 3,
+            _ => 0,
+        };
+        let from = (target.monitor.width, target.monitor.height);
+        let processor = Processor::new(&target.device, &target.context, from, turns, to, surfaces)?;
         Ok(Self {
             device: target.device.clone(),
             duplication,

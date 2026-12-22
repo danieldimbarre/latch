@@ -40,14 +40,17 @@ fn fit(from: (u32, u32), to: (u32, u32)) -> RECT {
 }
 
 impl Processor {
-    /// Prepares conversion from a desktop of size `from` into `surfaces`.
+    /// Prepares conversion from a desktop of size `from` into `surfaces`. Its
+    /// picture needs `turns` quarter turns clockwise to stand upright.
     pub fn new(
         device: &ID3D11Device,
         context: &ID3D11DeviceContext,
         from: (u32, u32),
+        turns: i32,
         to: (u32, u32),
         surfaces: &[ID3D11Texture2D],
     ) -> Result<Self> {
+        let raw = if turns % 2 == 1 { (from.1, from.0) } else { from };
         // SAFETY: all structures are fully initialised and outlive the calls.
         unsafe {
             let device: ID3D11VideoDevice = device.cast()?;
@@ -57,8 +60,8 @@ impl Processor {
                 device.CreateVideoProcessorEnumerator(&D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
                     InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
                     InputFrameRate: rate,
-                    InputWidth: from.0,
-                    InputHeight: from.1,
+                    InputWidth: raw.0,
+                    InputHeight: raw.1,
                     OutputFrameRate: rate,
                     OutputWidth: to.0,
                     OutputHeight: to.1,
@@ -82,6 +85,10 @@ impl Processor {
                 DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
             );
             context.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&area));
+            if turns != 0 {
+                let rotation = D3D11_VIDEO_PROCESSOR_ROTATION(turns);
+                context.VideoProcessorSetStreamRotation(&processor, 0, true, rotation);
+            }
             let outputs = surfaces
                 .iter()
                 .map(|surface| {
@@ -175,6 +182,7 @@ impl Processor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
 
     #[test]
     fn fits_without_distortion() {
@@ -188,15 +196,15 @@ mod tests {
         assert_eq!(r((1024, 768), (1920, 1080)), (240, 0, 1680, 1080));
     }
 
-    /// Luma that comes out for a black desktop with a cursor that is opaque
-    /// white on its left half and half transparent on its right.
-    #[test]
-    #[ignore = "needs a GPU"]
-    fn cursor_is_blended_with_its_alpha() {
-        use windows::Win32::Graphics::Dxgi::Common::*;
-        let target = crate::Target::open("").unwrap();
-        let (device, context) = (&target.device, &target.context);
-        let texture = |w: u32, h: u32, format, usage, bind: i32, pixels: Option<&[u32]>| unsafe {
+    /// Creates a texture. Without `bind` the CPU can read it.
+    fn texture(
+        device: &ID3D11Device,
+        (w, h): (u32, u32),
+        format: DXGI_FORMAT,
+        bind: i32,
+        pixels: Option<&[u32]>,
+    ) -> ID3D11Texture2D {
+        unsafe {
             let desc = D3D11_TEXTURE2D_DESC {
                 Width: w,
                 Height: h,
@@ -204,7 +212,7 @@ mod tests {
                 ArraySize: 1,
                 Format: format,
                 SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                Usage: usage,
+                Usage: if bind == 0 { D3D11_USAGE_STAGING } else { D3D11_USAGE_DEFAULT },
                 BindFlags: bind as u32,
                 CPUAccessFlags: if bind == 0 { D3D11_CPU_ACCESS_READ.0 as u32 } else { 0 },
                 MiscFlags: 0,
@@ -219,33 +227,78 @@ mod tests {
                 .CreateTexture2D(&desc, data.as_ref().map(|d| d as *const _), Some(&mut out))
                 .unwrap();
             out.unwrap()
-        };
-        let (bgra, target_bit) = (DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_RENDER_TARGET.0);
+        }
+    }
+
+    const BGRA: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
+    const TARGET: i32 = D3D11_BIND_RENDER_TARGET.0;
+    const ENCODER: i32 = TARGET | D3D11_BIND_VIDEO_ENCODER.0;
+
+    /// Reads the brightness of a pixel.
+    fn luma(target: &crate::Target, from: &ID3D11Texture2D, x: usize, y: usize) -> u8 {
+        unsafe {
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            from.GetDesc(&mut desc);
+            let staging =
+                texture(&target.device, (desc.Width, desc.Height), DXGI_FORMAT_NV12, 0, None);
+            target.context.CopyResource(&staging, from);
+            let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+            target.context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut map)).unwrap();
+            let value = *map.pData.cast::<u8>().add(y * map.RowPitch as usize + x);
+            target.context.Unmap(&staging, 0);
+            value
+        }
+    }
+
+    /// The panel of an upright monitor scans a picture that lies on its side.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn rotated_monitors_are_set_upright() {
+        let target = crate::Target::open("").unwrap();
+        // White in the upper left quarter.
+        let picture: Vec<u32> = (0..640 * 360)
+            .map(|i| if i % 640 < 320 && i / 640 < 180 { 0xffff_ffff } else { 0xff00_0000 })
+            .collect();
+        let picture = texture(&target.device, (640, 360), BGRA, TARGET, Some(&picture));
+        // Quarter turns clockwise and the corner where the white ends up.
+        for (turns, corner) in [(0, (0, 0)), (1, (1, 0)), (2, (1, 1)), (3, (0, 1))] {
+            let size = if turns % 2 == 1 { (360, 640) } else { (640, 360) };
+            let output = texture(&target.device, size, DXGI_FORMAT_NV12, ENCODER, None);
+            let surfaces = std::slice::from_ref(&output);
+            let processor =
+                Processor::new(&target.device, &target.context, size, turns, size, surfaces)
+                    .unwrap();
+            processor.convert(processor.input(&picture).unwrap(), None, 0).unwrap();
+            for at in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                let point = |i: usize, size: u32| size as usize / 4 + i * size as usize / 2;
+                let value = luma(&target, &output, point(at.0, size.0), point(at.1, size.1));
+                let wanted = if at == corner { 235 } else { 16 };
+                assert!(value.abs_diff(wanted) <= 2, "{turns} turns, {at:?}: {value}");
+            }
+        }
+    }
+
+    /// Luma that comes out for a black desktop with a cursor that is opaque
+    /// white on its left half and half transparent on its right.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn cursor_is_blended_with_its_alpha() {
+        let target = crate::Target::open("").unwrap();
+        let (device, context) = (&target.device, &target.context);
+        let size = (640, 360);
         let black = vec![0xff00_0000; 640 * 360];
-        let desktop = texture(640, 360, bgra, D3D11_USAGE_DEFAULT, target_bit, Some(&black));
+        let desktop = texture(device, size, BGRA, TARGET, Some(&black));
         let shape: Vec<u32> =
             (0..32 * 32).map(|i| if i % 32 < 16 { 0xffff_ffff } else { 0x80ff_ffff }).collect();
-        let shape = texture(32, 32, bgra, D3D11_USAGE_DEFAULT, target_bit, Some(&shape));
-        let nv12 = DXGI_FORMAT_NV12;
-        let bind = target_bit | D3D11_BIND_VIDEO_ENCODER.0;
-        let output = texture(640, 360, nv12, D3D11_USAGE_DEFAULT, bind, None);
-        let staging = texture(640, 360, nv12, D3D11_USAGE_STAGING, 0, None);
-
-        let size = (640, 360);
+        let shape = texture(device, (32, 32), BGRA, TARGET, Some(&shape));
+        let output = texture(device, size, DXGI_FORMAT_NV12, ENCODER, None);
         let processor =
-            Processor::new(device, context, size, size, std::slice::from_ref(&output)).unwrap();
+            Processor::new(device, context, size, 0, size, std::slice::from_ref(&output)).unwrap();
         assert!(processor.blends);
         let area = RECT { left: 100, top: 100, right: 132, bottom: 132 };
         let cursor = Some((processor.input(&shape).unwrap(), area));
         processor.convert(processor.input(&desktop).unwrap(), cursor, 0).unwrap();
-        let luma = |x: usize, y: usize| unsafe {
-            context.CopyResource(&staging, &output);
-            let mut map = D3D11_MAPPED_SUBRESOURCE::default();
-            context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut map)).unwrap();
-            let value = *map.pData.cast::<u8>().add(y * map.RowPitch as usize + x);
-            context.Unmap(&staging, 0);
-            value
-        };
+        let luma = |x, y| luma(&target, &output, x, y);
         let points = [luma(50, 50), luma(108, 116), luma(124, 116), luma(140, 116)];
         for (value, wanted) in points.iter().zip([16u8, 235, 126, 16]) {
             assert!(value.abs_diff(wanted) <= 3, "{points:?}");
