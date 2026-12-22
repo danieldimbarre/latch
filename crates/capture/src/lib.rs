@@ -86,8 +86,10 @@ impl From<windows::core::Error> for Error {
 /// What a capture tick produced.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Grab {
-    /// The surface was filled with a new picture.
-    New,
+    /// The surface was filled with a new picture. `pictures` counts those that
+    /// appeared on the screen since the last one, and is zero if only the
+    /// cursor changed.
+    New { pictures: u32 },
     /// Nothing changed since the last call. The surface was not touched.
     Unchanged,
 }

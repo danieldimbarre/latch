@@ -104,6 +104,6 @@ impl Duplication {
         };
         self.processor.convert(desktop, cursor, index)?;
         self.fresh = false;
-        Ok(Grab::New)
+        Ok(Grab::New { pictures: info.AccumulatedFrames })
     }
 }

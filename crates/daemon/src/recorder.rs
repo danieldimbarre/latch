@@ -393,6 +393,8 @@ struct Ticker {
     epoch: Epoch,
     fps: i64,
     next: i64,
+    /// How long after the start of a frame the picture is taken.
+    offset: i64,
 }
 
 impl Ticker {
@@ -407,16 +409,20 @@ impl Ticker {
             )
             .unwrap_or_default()
         };
-        Self { timer, epoch, fps: fps as i64, next: 0 }
+        Self { timer, epoch, fps: fps as i64, next: 0, offset: 0 }
     }
 
     fn ticks(&self, frame: i64) -> i64 {
         frame * TICKS_PER_SECOND / self.fps
     }
 
+    fn frames(&self, ticks: i64) -> i64 {
+        (ticks * self.fps + TICKS_PER_SECOND / 2) / TICKS_PER_SECOND
+    }
+
     /// Waits for the next frame and returns its time in session ticks.
     fn wait(&mut self) -> i64 {
-        let now = self.epoch.ticks(counter());
+        let now = self.epoch.ticks(counter()) - self.offset;
         let current = now * self.fps / TICKS_PER_SECOND;
         self.next = (self.next + 1).max(current);
         let due = self.ticks(self.next);
@@ -437,7 +443,7 @@ impl Ticker {
 
     /// The frame that is due right now, after waiting for something else.
     fn catch_up(&mut self) -> i64 {
-        let now = self.epoch.ticks(counter()) * self.fps / TICKS_PER_SECOND;
+        let now = (self.epoch.ticks(counter()) - self.offset) * self.fps / TICKS_PER_SECOND;
         self.next = self.next.max(now);
         self.ticks(self.next)
     }
@@ -449,6 +455,62 @@ impl Drop for Ticker {
             // SAFETY: closed exactly once.
             let _ = unsafe { CloseHandle(self.timer) };
         }
+    }
+}
+
+/// Finds the moment at which Windows hands over pictures.
+///
+/// While a game fills the GPU, Windows may keep pictures back for two or three
+/// refreshes of the monitor. How often depends on the moment of each frame at
+/// which they are asked for: from almost never to two in five. The good moment
+/// differs from one recording to the next, and what decides it is not known. So
+/// when pictures get lost, every moment has a try and the best one stays.
+#[derive(Default)]
+struct Moments {
+    frames: u32,
+    lost: u32,
+    /// Pictures lost at each moment that was tried in this round.
+    tried: Vec<u32>,
+    /// Frames until the next round may start.
+    rest: u32,
+}
+
+impl Moments {
+    /// How many moments of a frame are tried.
+    const COUNT: usize = 8;
+    /// Frames that a moment is judged by.
+    const WINDOW: u32 = 60;
+    /// Losing this many of them starts a round.
+    const TOO_MANY: u32 = 4;
+    /// Frames between two rounds, half a minute at 60 fps.
+    const REST: u32 = 1800;
+
+    /// Counts a picture and those that were lost before it. Returns the moment to use from now on if it changes.
+    fn judge(&mut self, lost: u32) -> Option<usize> {
+        self.frames += 1;
+        self.lost += lost;
+        self.rest = self.rest.saturating_sub(1);
+        if self.frames < Self::WINDOW {
+            return None;
+        }
+        let lost = std::mem::take(&mut self.lost);
+        self.frames = 0;
+        if self.tried.is_empty() && (lost < Self::TOO_MANY || self.rest > 0) {
+            return None;
+        }
+        self.tried.push(lost);
+        if self.tried.len() < Self::COUNT {
+            return Some(self.tried.len());
+        }
+        // The neighbours count too: the middle of a good stretch is safer than
+        // its edge.
+        let tried = std::mem::take(&mut self.tried);
+        self.rest = Self::REST;
+        let around = |i: usize| {
+            let at = |by| tried[(i + by) % Self::COUNT];
+            2 * at(0) + at(1) + at(Self::COUNT - 1)
+        };
+        (0..Self::COUNT).min_by_key(|&i| around(i))
     }
 }
 
@@ -524,6 +586,9 @@ impl<'a> VideoThread<'a> {
         let mut lost = Instant::now();
         let mut search = Instant::now() + SEARCH;
         let (mut last, mut sent) = (None, i64::MIN);
+        // The time of the last new picture.
+        let mut seen = None;
+        let mut moments = Moments::default();
         let mut seconds = 0;
         let mut trim = Some(self.shared.epoch.ticks(counter()) / TICKS_PER_SECOND + SETTLED);
         while !self.stop.load(Relaxed) {
@@ -575,13 +640,30 @@ impl<'a> VideoThread<'a> {
             // Without a free surface the GPU is far behind. Skipping the frame
             // is the only thing that helps it.
             if let (Some(source), Some(surface)) = (&mut capture, encoder.free_surface()) {
+                let mut pictures = 0;
                 match source.grab(surface, patience) {
-                    Ok(Grab::New) => (last, new) = (Some(surface), true),
+                    Ok(Grab::New { pictures: shown }) => {
+                        (last, new, pictures) = (Some(surface), true, shown);
+                    }
                     Ok(Grab::Unchanged) => {}
                     Err(latch_capture::Error::DeviceLost) => return Err("a GPU reiniciou".into()),
                     Err(_) => (capture, lost) = (None, Instant::now()),
                 }
                 now = self.ticker.catch_up();
+                if new {
+                    let gap = seen.replace(now).map_or(0, |at| self.ticker.frames(now - at) - 1);
+                    let lost = gap.clamp(0, pictures.saturating_sub(1) as i64);
+                    if let Some(moment) = moments.judge(lost as u32) {
+                        let offset = self.ticker.ticks(1) * moment as i64 / Moments::COUNT as i64;
+                        self.ticker.offset = offset;
+                        if moments.tried.is_empty() {
+                            let ms = offset * 1000 / TICKS_PER_SECOND;
+                            log!(
+                                "Windows kept pictures back; they are now taken {ms} ms into each frame"
+                            );
+                        }
+                    }
+                }
             }
             let Some(surface) = last else { continue };
             if may_skip && !new && now - sent < HEARTBEAT {
@@ -673,6 +755,32 @@ mod tests {
             audio: Default::default(),
             waiting: AtomicU32::new(0),
         })
+    }
+
+    /// Judges one window at a moment and returns the next moment, if any.
+    fn window(moments: &mut Moments, lost: u32) -> Option<usize> {
+        let mut next = None;
+        for frame in 0..Moments::WINDOW {
+            next = next.or(moments.judge(u32::from(frame < lost)));
+        }
+        next
+    }
+
+    #[test]
+    fn pictures_are_taken_at_the_best_moment() {
+        let mut moments = Moments::default();
+        assert_eq!(window(&mut moments, Moments::TOO_MANY - 1), None);
+        // The seventh moment is good by itself, but only by luck: its neighbours
+        // are bad. The third lies in the middle of a good stretch.
+        let lost = [25, 9, 2, 1, 3, 20, 0, 30];
+        for (i, lost) in lost.into_iter().enumerate() {
+            let next = window(&mut moments, lost);
+            assert_eq!(next, Some(if i < 7 { i + 1 } else { 3 }));
+        }
+        // It stays for a while, however bad it gets.
+        let rest = Moments::REST / Moments::WINDOW;
+        assert!((1..rest).all(|_| window(&mut moments, 30).is_none()));
+        assert_eq!(window(&mut moments, 30), Some(1));
     }
 
     #[test]
