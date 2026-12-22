@@ -1,0 +1,10 @@
+/target
+/dist
+*.pdb
+*.log
+*.obu
+*.nv12
+*.partial
+.claude/
+.vscode/
+.idea/
