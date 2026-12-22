@@ -37,7 +37,7 @@ use windows::{
             WindowsAndMessaging::*,
         },
     },
-    core::{HSTRING, Result, w},
+    core::{HSTRING, PCWSTR, Result, w},
 };
 
 use crate::{
@@ -53,6 +53,8 @@ const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
 
 /// Another thread has put something into a channel.
 const WAKE: u32 = WM_APP + 2;
+/// How the settings window can be found.
+pub const SETTINGS_TITLE: PCWSTR = w!("Configurações do Latch");
 /// Seconds of the short replay.
 const SHORT: u32 = 30;
 /// Leaving a game for less than this keeps the recording alive.
@@ -506,7 +508,7 @@ impl App {
         {
             // SAFETY: a window that is not found gives an error.
             unsafe {
-                if let Ok(window) = FindWindowW(None, w!("Configurações do Latch")) {
+                if let Ok(window) = FindWindowW(None, SETTINGS_TITLE) {
                     let _ = ShowWindow(window, SW_RESTORE);
                     let _ = SetForegroundWindow(window);
                 }

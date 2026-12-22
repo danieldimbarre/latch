@@ -5,6 +5,7 @@ mod app;
 mod autostart;
 mod clip;
 mod foreground;
+mod installer;
 mod log;
 mod recorder;
 mod server;
@@ -29,6 +30,10 @@ struct Options {
     config: Option<PathBuf>,
     /// `--save [seconds]` or `--quit`, sent to the running daemon.
     request: Option<Request>,
+    /// `--close`: the installer is about to replace the files.
+    close: bool,
+    /// `--uninstall`: the same, and Latch will not come back.
+    uninstall: bool,
 }
 
 fn options() -> Options {
@@ -38,6 +43,8 @@ fn options() -> Options {
         match arg.to_str() {
             Some("--config") => options.config = args.next().map(PathBuf::from),
             Some("--quit") => options.request = Some(Request::Quit),
+            Some("--close") => options.close = true,
+            Some("--uninstall") => options.uninstall = true,
             Some("--save") => {
                 let seconds = args.peek().and_then(|a| a.to_str()?.parse().ok());
                 options.request = Some(Request::Save { seconds });
@@ -70,6 +77,13 @@ fn stay_awake() {
 
 fn main() -> ExitCode {
     let options = options();
+    if options.close || options.uninstall {
+        installer::close_everything();
+        if options.uninstall {
+            let _ = autostart::set(false);
+        }
+        return ExitCode::SUCCESS;
+    }
     if let Some(request) = options.request {
         return match server::ask(&request) {
             Some(_) => ExitCode::SUCCESS,
