@@ -126,6 +126,16 @@ unsafe fn video_type(settings: &Settings, subtype: &GUID) -> windows::core::Resu
     Ok(kind)
 }
 
+/// The largest quantiser that the driver knows, if it tells.
+unsafe fn highest_quantiser(api: &ICodecAPI) -> Option<u64> {
+    let (mut low, mut high, mut step) = Default::default();
+    let id = &CODECAPI_AVEncVideoEncodeFrameTypeQP;
+    api.GetParameterRange(id, &mut low, &mut high, &mut step).ok()?;
+    // I, P and B pictures have 16 bits each and the same range.
+    let highest = u64::try_from(&high).ok()? & 0xffff;
+    (highest > 0).then_some(highest)
+}
+
 impl MfEncoder {
     pub fn new(device: &ID3D11Device, settings: &Settings) -> Result<Self, Error> {
         // SAFETY: a documented sequence of calls on objects owned here.
@@ -168,19 +178,18 @@ impl MfEncoder {
         let tune = |id: &GUID, value: VARIANT| {
             api.as_ref().is_some_and(|api| api.SetValue(id, &value).is_ok())
         };
-        let quantiser = settings.quantiser as u64;
-        let raised = match settings.codec {
-            VideoCodec::Av1 => (quantiser * 6 / 5).min(255),
-            _ => (quantiser + 2).min(51),
-        };
         let constant = tune(
             &CODECAPI_AVEncCommonRateControlMode,
             VARIANT::from(eAVEncCommonRateControlMode_Quality.0 as u32),
         );
         let _ = tune(&CODECAPI_AVEncMPVGOPSize, VARIANT::from(settings.fps * GOP_SECONDS));
-        // More B-frames than two are not certified, so many drivers stop there.
-        let b_frames = [3u32, 2]
-            .into_iter()
+        // B-frames slow AV1 down to a tenth on Intel, and other drivers do not
+        // know them. More than two are not certified for any codec, so many
+        // drivers stop there.
+        let wanted: &[u32] = if settings.codec == VideoCodec::Av1 { &[0] } else { &[3, 2, 0] };
+        let b_frames = wanted
+            .iter()
+            .copied()
             .find(|n| tune(&CODECAPI_AVEncMPVDefaultBPictureCount, VARIANT::from(*n)))
             .unwrap_or(0);
 
@@ -200,11 +209,16 @@ impl MfEncoder {
         let input = if settings.ten_bit { MFVideoFormat_P010 } else { MFVideoFormat_NV12 };
         transform.SetInputType(0, &video_type(settings, &input)?, 0)?;
 
-        // One quantiser each for I, P and B pictures.
-        let each = quantiser | quantiser << 16 | raised << 32;
+        // One quantiser each for I, P and B pictures. AV1 has 255 steps, which
+        // some drivers divide by four.
+        let quantiser = settings.quantiser as u64;
+        let scale = if settings.codec == VideoCodec::Av1 { 255 } else { 51 };
+        let steps = api.as_ref().and_then(|api| highest_quantiser(api)).unwrap_or(scale);
+        let value = |q: u64| (q.min(scale) * steps + scale / 2) / scale;
+        let raised = if scale == 255 { quantiser * 6 / 5 } else { quantiser + 2 };
+        let each = value(quantiser) | value(quantiser) << 16 | value(raised) << 32;
         let exact = tune(&CODECAPI_AVEncVideoEncodeQP, VARIANT::from(each));
         if !exact {
-            let scale = if settings.codec == VideoCodec::Av1 { 255 } else { 51 };
             let quality = 100 - (quantiser * 100 / scale).min(99) as u32;
             let _ = tune(&CODECAPI_AVEncCommonQuality, VARIANT::from(quality));
         }

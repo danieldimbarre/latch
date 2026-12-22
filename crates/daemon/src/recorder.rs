@@ -14,11 +14,11 @@ use std::{
 use latch_audio::{Engine, counter};
 use latch_capture::{Duplication, Grab, Target};
 use latch_core::{
-    config::{BufferMode, Config},
+    config::{BufferMode, Config, EncoderPath},
     media::{AudioFormat, Epoch, Packet, TICKS_PER_SECOND, VideoFormat},
     ring::{BlockStore, Limits, Ring, SpillJob},
 };
-use latch_encode::{Encoded, Encoder, Settings};
+use latch_encode::{Backend, Encoded, Encoder, Settings};
 use windows::{
     Win32::{
         Foundation::{CloseHandle, HANDLE},
@@ -491,8 +491,13 @@ impl<'a> VideoThread<'a> {
             ten_bit: video.ten_bit,
             quantiser: video.quality.quantiser(video.codec),
         };
-        let mut encoder = latch_encode::open(target.monitor.vendor, &target.device, &settings)
-            .map_err(|e| format!("encoder: {e}"))?;
+        let mut encoder = match video.encoder {
+            EncoderPath::Auto => {
+                latch_encode::open(target.monitor.vendor, &target.device, &settings)
+            }
+            EncoderPath::Windows => Backend::MediaFoundation.open(&target.device, &settings),
+        }
+        .map_err(|e| format!("encoder: {e}"))?;
         log!("{} on {}", encoder.describe(), target.monitor.gpu);
         self.shared.video.lock().unwrap().encoder = encoder.describe();
 

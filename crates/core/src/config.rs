@@ -82,10 +82,21 @@ impl Quality {
     }
 }
 
+/// How to reach the video encoder of the GPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EncoderPath {
+    /// The interface of the GPU vendor, or Windows where there is none.
+    Auto,
+    /// The interface of Windows.
+    Windows,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Video {
     pub codec: Codec,
+    pub encoder: EncoderPath,
     pub quality: Quality,
     pub ten_bit: bool,
 }
@@ -220,7 +231,12 @@ impl Default for Capture {
 
 impl Default for Video {
     fn default() -> Self {
-        Self { codec: Codec::Av1, quality: Quality::High, ten_bit: false }
+        Self {
+            codec: Codec::Av1,
+            encoder: EncoderPath::Auto,
+            quality: Quality::High,
+            ten_bit: false,
+        }
     }
 }
 
