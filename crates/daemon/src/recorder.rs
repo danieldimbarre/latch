@@ -486,7 +486,9 @@ impl Drop for Ticker {
 struct Moments {
     frames: u32,
     lost: u32,
-    /// Pictures lost at each moment that was tried in this round.
+    /// The moment in use, or the first one of this round.
+    base: usize,
+    /// Pictures lost at each moment that was tried in this round, from `base` on.
     tried: Vec<u32>,
     /// Frames until the next round may start.
     rest: u32,
@@ -502,7 +504,8 @@ impl Moments {
     /// Frames between two rounds, half a minute at 60 fps.
     const REST: u32 = 1800;
 
-    /// Counts a picture and those that were lost before it. Returns the moment to use from now on if it changes.
+    /// Counts a picture and those that were lost before it. Returns the moment to
+    /// use from now on if it changes.
     fn judge(&mut self, lost: u32) -> Option<usize> {
         self.frames += 1;
         self.lost += lost;
@@ -517,7 +520,7 @@ impl Moments {
         }
         self.tried.push(lost);
         if self.tried.len() < Self::COUNT {
-            return Some(self.tried.len());
+            return Some((self.base + self.tried.len()) % Self::COUNT);
         }
         // The neighbours count too: the middle of a good stretch is safer than
         // its edge.
@@ -527,7 +530,9 @@ impl Moments {
             let at = |by| tried[(i + by) % Self::COUNT];
             2 * at(0) + at(1) + at(Self::COUNT - 1)
         };
-        (0..Self::COUNT).min_by_key(|&i| around(i))
+        let best = (0..Self::COUNT).min_by_key(|&i| around(i))?;
+        self.base = (self.base + best) % Self::COUNT;
+        Some(self.base)
     }
 }
 
@@ -536,6 +541,7 @@ struct VideoThread<'a> {
     config: &'a Config,
     stop: &'a AtomicBool,
     ticker: Ticker,
+    moments: Moments,
     /// Fixed for the whole recording. A game that changes the resolution is
     /// scaled, because one clip can only have one size.
     size: Option<(u32, u32)>,
@@ -550,7 +556,8 @@ impl<'a> VideoThread<'a> {
         // uses every core delays frames.
         let class = unsafe { AvSetMmThreadCharacteristicsW(w!("Capture"), &mut task) };
         let ticker = Ticker::new(shared.epoch, config.capture.fps);
-        let mut this = Self { shared, config, stop, ticker, size: None, settled: false };
+        let moments = Moments::default();
+        let mut this = Self { shared, config, stop, ticker, moments, size: None, settled: false };
         while !stop.load(Relaxed) {
             if let Err(e) = this.record() {
                 shared.fail(Some(e));
@@ -605,7 +612,6 @@ impl<'a> VideoThread<'a> {
         let (mut last, mut sent) = (None, i64::MIN);
         // The time of the last new picture.
         let mut seen = None;
-        let mut moments = Moments::default();
         let mut seconds = 0;
         let mut trim = Some(self.shared.epoch.ticks(counter()) / TICKS_PER_SECOND + SETTLED);
         while !self.stop.load(Relaxed) {
@@ -676,10 +682,10 @@ impl<'a> VideoThread<'a> {
                 if new {
                     let gap = seen.replace(now).map_or(0, |at| self.ticker.frames(now - at) - 1);
                     let lost = gap.clamp(0, pictures.saturating_sub(1) as i64);
-                    if let Some(moment) = moments.judge(lost as u32) {
+                    if let Some(moment) = self.moments.judge(lost as u32) {
                         let offset = self.ticker.ticks(1) * moment as i64 / Moments::COUNT as i64;
                         self.ticker.offset = offset;
-                        if moments.tried.is_empty() {
+                        if self.moments.tried.is_empty() {
                             let ms = offset * 1000 / TICKS_PER_SECOND;
                             log!(
                                 "Windows kept pictures back; they are now taken {ms} ms into each frame"
@@ -803,7 +809,12 @@ mod tests {
         // It stays for a while, however bad it gets.
         let rest = Moments::REST / Moments::WINDOW;
         assert!((1..rest).all(|_| window(&mut moments, 30).is_none()));
-        assert_eq!(window(&mut moments, 30), Some(1));
+        // The next round starts from the moment in use and tries all the others.
+        let lost = [30, 30, 30, 30, 2, 1, 2, 30];
+        for (i, lost) in lost.into_iter().enumerate() {
+            let next = window(&mut moments, lost);
+            assert_eq!(next, Some((3 + if i < 7 { i + 1 } else { 5 }) % Moments::COUNT));
+        }
     }
 
     #[test]
