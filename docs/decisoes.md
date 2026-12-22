@@ -24,7 +24,8 @@ A conclusão guiou o resto: otimizar o código em Rust não muda nada. Só ajuda
 | Decisão | Medição |
 |---|---|
 | oneVPL em vez de Direct3D 12 Video nesta placa | Mesma imagem, um quinto da CPU |
-| Desktop Duplication em vez de Windows.Graphics.Capture | Com jogo, 87 contra 115 Mc/s. Com a tela parada, a segunda faz o DWM gastar 60 % a mais |
+| Desktop Duplication em vez de Windows.Graphics.Capture | Com jogo, 87 contra 115 Mc/s. Com a tela parada, a segunda faz o DWM gastar 60 % a mais. Com a placa a 100 %, a segunda entregou de 50 a 56 quadros por segundo, e a primeira de 41 a 59 |
+| Mudar o instante da captura quando o Windows retém imagens | Com a placa a 100 %, a perda caiu de 21 para 8, de 7,8 para 3,9 e de 5 para 0,7 a cada 60 quadros, em três gravações. Não custa nada ao jogo, e sem perda não se ativa |
 | Devolver o quadro ao Windows logo após a conversão | Segurá-lo até o quadro seguinte reduziu os quadros capturados pela metade com a GPU cheia |
 | Dormir até a tela mudar e pular quadros repetidos | 31 % menos ciclos no desktop. Em jogo não muda nada, porque todo quadro é novo |
 | AV1 com blocos copiados dentro do quadro (IBC) e cenário de streaming de jogo | A melhor combinação medida: VMAF 96,5 com 19,3 Mbps e 84,2 com 6,8 Mbps, em 720p60 |
@@ -45,7 +46,10 @@ A conclusão guiou o resto: otimizar o código em Rust não muda nada. Só ajuda
 | GOP de 3 a 6 s em vez de 2 s | No máximo 1,5 % de tamanho, com 0,06 a 0,14 a menos de VMAF. O clipe perderia precisão no corte |
 | `StrictGOP` | Bytes idênticos |
 | Prioridade de GPU menor para a captura (-2 e -7) | Mesmo FPS no jogo e mesmos quadros capturados com a placa a 100 % |
-| Pedir o quadro em fatias de 1 ou 4 ms, ou com prioridade de GPU 7 | Com a placa a 100 %, a mesma perda que uma espera única (2 a 5 % dos quadros). As imagens não chegam à captura, por mais que se pergunte |
+| Pedir o quadro em fatias de 1 ou 4 ms, ou com prioridade de GPU 7 | Com a placa a 100 %, a mesma perda que uma espera única. As imagens não chegam à captura, por mais que se pergunte |
+| Manter o compositor do Windows acordado (`DwmFlush`, relógio do compositor, `DCompositionBoostCompositorClock`) | Mesma perda de quadros com a placa a 100 % |
+| Prender a captura à atualização do monitor | O melhor instante muda de uma gravação para outra, então uma fase fixa não serve |
+| Aceitar também RGBA na Desktop Duplication | Mesmo FPS e mesmos quadros, com um jogo em BGRA. Falta medir com um jogo em RGBA |
 | Prealocar o arquivo inteiro do buffer | Mesma velocidade que reservar em passos, ocupando o espaço desde o início |
 | `target-cpu=native` | Só afeta o 1 % que é código do Latch e impediria o programa de rodar em outros PCs |
 | Ajustes extras de QP por tipo de quadro | Pior qualidade pelo mesmo tamanho |
@@ -113,7 +117,7 @@ O codificador e o disco acompanharam sem atraso. Os quadros que faltam são imag
 
 ## Limites conhecidos
 
-- Com a GPU a 100 %, a Desktop Duplication deixa de entregar de 2 a 5 % dos quadros. Limitar o FPS do jogo evita isso: com a placa a 60 %, faltou no máximo 1 quadro em 360.
+- Com a GPU a 100 %, a Desktop Duplication pode reter imagens por duas ou três atualizações do monitor. Em parte das gravações quase nada se perde. Em outras a perda chega a 40 % dos quadros nos piores instantes, e o ajuste automático a reduz para 1 a 13 %. A causa não é conhecida. Os testes foram feitos com o OBS aberto, que pode influenciar. Na tela do jogo nada se perde. Limitar o FPS do jogo evita isso: com a placa a 60 %, faltou no máximo 1 quadro em 360.
 - O teste do PC repete a perda do jogo com cerca de 1 ponto percentual de variação. Por isso a janela só mostra valores inteiros.
 - O bitrate não tem teto. A qualidade é fixa e o tamanho varia com a cena. O limite do buffer em megabytes evita surpresas, encurtando o replay.
 - Pular quadros gera um arquivo de taxa variável. Alguns editores não lidam bem com isso, e a opção pode ser desligada.
