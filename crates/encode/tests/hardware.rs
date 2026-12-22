@@ -37,7 +37,8 @@ fn device() -> (u32, ID3D11Device, ID3D11DeviceContext) {
     }
 }
 
-fn run(codec: VideoCodec, ten_bit: bool, quantiser: u16) {
+/// Encodes one frame at each of `at`, counted in frames.
+fn run(codec: VideoCodec, ten_bit: bool, quantiser: u16, at: &[i64], name: &str) {
     let (vendor, device, context) = device();
     let (width, height) = (1280u32, 720u32);
     let settings = Settings { codec, width, height, fps: FPS, ten_bit, quantiser };
@@ -46,10 +47,12 @@ fn run(codec: VideoCodec, ten_bit: bool, quantiser: u16) {
 
     let mut ring = Ring::new(Limits { seconds: 60, max_bytes: u64::MAX }, 0, false);
     let mut times = Vec::new();
-    let mut keys = 0;
+    let mut keys = Vec::new();
     let mut store = |e: latch_encode::Encoded<'_>| {
         times.push((e.dts, e.dts + e.composition_offset as i64));
-        keys += e.key as usize;
+        if e.key {
+            keys.push(e.dts + e.composition_offset as i64);
+        }
         ring.push(Packet {
             track: 0,
             key: e.key,
@@ -60,7 +63,8 @@ fn run(codec: VideoCodec, ten_bit: bool, quantiser: u16) {
     };
     let bytes = if ten_bit { 2 } else { 1 };
     let mut picture = vec![0u8; (width * height * 3 / 2) as usize * bytes];
-    for n in 0..300 {
+    for (n, at) in at.iter().enumerate() {
+        let n = n as u32;
         // A grid that moves four pixels per frame, on grey chroma.
         for (i, sample) in picture.chunks_exact_mut(bytes).enumerate() {
             let (x, y) = (i as u32 % width, i as u32 / width);
@@ -74,16 +78,22 @@ fn run(codec: VideoCodec, ten_bit: bool, quantiser: u16) {
             context.UpdateSubresource(target, 0, None, picture.as_ptr().cast(), pitch, 0);
             context.Flush();
         }
-        encoder.encode(surface, n as i64 * FRAME, &mut store).unwrap();
+        encoder.encode(surface, at * FRAME, &mut store).unwrap();
     }
     encoder.flush(&mut store).unwrap();
 
-    assert_eq!(times.len(), 300);
-    assert_eq!(keys, 3, "a key frame every two seconds");
+    assert_eq!(times.len(), at.len());
+    let gap = at.windows(2).map(|a| a[1] - a[0]).max().unwrap();
+    assert!(
+        keys.windows(2).all(|k| k[1] - k[0] < (120 + gap) * FRAME && k[1] - k[0] >= 120 * FRAME),
+        "a key frame every two seconds, not {keys:?}"
+    );
+    assert_eq!(keys.len() as i64, 1 + at.last().unwrap() / 120);
+    assert!(times.iter().all(|t| t.0 <= t.1), "nothing is shown before it is decoded");
     assert!(times.windows(2).all(|t| t[0].0 < t[1].0), "decode times must increase");
     let mut shown: Vec<_> = times.iter().map(|t| t.1).collect();
     shown.sort_unstable();
-    assert!(shown.iter().enumerate().all(|(n, t)| *t == n as i64 * FRAME), "{:?}", &shown[..8]);
+    assert!(shown.iter().zip(at).all(|(t, at)| *t == at * FRAME), "{:?}", &shown[..8]);
 
     let snapshot = ring.snapshot(ring.last_video_dts(), 60).unwrap();
     let format = encoder.format().unwrap();
@@ -96,7 +106,7 @@ fn run(codec: VideoCodec, ten_bit: bool, quantiser: u16) {
         })
         .unwrap();
     if let Some(folder) = std::env::var_os("LATCH_KEEP") {
-        let name = format!("{codec:?}{}.mp4", if ten_bit { "10" } else { "" });
+        let name = format!("{codec:?}{}{name}.mp4", if ten_bit { "10" } else { "" });
         std::fs::write(std::path::Path::new(&folder).join(name), file).unwrap();
     }
 }
@@ -104,9 +114,14 @@ fn run(codec: VideoCodec, ten_bit: bool, quantiser: u16) {
 #[test]
 #[ignore = "needs a supported GPU"]
 fn every_codec_produces_a_playable_clip() {
-    run(VideoCodec::Av1, false, 80);
-    run(VideoCodec::Av1, true, 80);
-    run(VideoCodec::Hevc, false, 25);
-    run(VideoCodec::Hevc, true, 25);
-    run(VideoCodec::H264, false, 25);
+    let steady: Vec<_> = (0..300).collect();
+    // One second of motion, eight with a frame every half second, one of motion.
+    let quiet: Vec<_> = (0..60).chain((60..540).step_by(30)).chain(540..600).collect();
+    for (at, name) in [(&steady, ""), (&quiet, "-quiet")] {
+        run(VideoCodec::Av1, false, 80, at, name);
+        run(VideoCodec::Av1, true, 80, at, name);
+        run(VideoCodec::Hevc, false, 25, at, name);
+        run(VideoCodec::Hevc, true, 25, at, name);
+        run(VideoCodec::H264, false, 25, at, name);
+    }
 }

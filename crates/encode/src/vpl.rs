@@ -38,6 +38,9 @@ use crate::{Encoded, Encoder, Error, Settings, Sink, vpl_sys::*};
 /// capture loop for up to 25 ms; four keep the worst tick near 3 ms.
 const ASYNC_DEPTH: u16 = 4;
 const GOP_SECONDS: u32 = 2;
+/// How many places a frame can move between decoding and showing. The middle of
+/// three B-frames is decoded first and the others refer to it.
+const REORDER: i64 = 2;
 /// VPL counts time in 90 kHz units.
 const TICKS_PER_STAMP: i64 = TICKS_PER_SECOND / 90_000;
 
@@ -58,6 +61,15 @@ pub struct VplEncoder {
     #[expect(clippy::vec_box)]
     idle: Vec<Box<Task>>,
     last: Option<usize>,
+    /// Decode times of the packets to come, unused for AV1. The runtime derives
+    /// them from the frame rate, which is wrong when frames are skipped.
+    decode_times: VecDeque<i64>,
+    /// Nominal duration of a frame in session ticks.
+    frame_ticks: i64,
+    /// Asks for a key frame. Boxed for the same reason as `frames`.
+    key: Box<EncodeCtrl>,
+    /// Time of the last key frame that was asked for.
+    key_at: Option<i64>,
     codec: VideoCodec,
     ten_bit: bool,
     size: (u32, u32),
@@ -189,6 +201,10 @@ impl VplEncoder {
                 running: VecDeque::new(),
                 idle: Vec::new(),
                 last: None,
+                decode_times: VecDeque::new(),
+                frame_ticks: TICKS_PER_SECOND / settings.fps as i64,
+                key: Box::new(EncodeCtrl { FrameType: FRAMETYPE_KEY, ..Default::default() }),
+                key_at: None,
                 codec: settings.codec,
                 ten_bit: settings.ten_bit,
                 size: (settings.width, settings.height),
@@ -396,7 +412,7 @@ impl VplEncoder {
         let dts = match self.codec {
             // AV1 hides reordering inside temporal units.
             VideoCodec::Av1 => pts,
-            _ => task.stream.DecodeTimeStamp * TICKS_PER_STAMP,
+            _ => self.decode_times.pop_front().unwrap_or(pts),
         };
         let unit = &task.data[range];
         if key && self.format.is_none() {
@@ -449,6 +465,16 @@ impl VplEncoder {
                 ptr::from_mut(surface)
             }
         };
+        // The runtime counts frames, but a still desktop has only a few per
+        // second. Clips can only start at a key frame, so time decides.
+        let interval = GOP_SECONDS as i64 * TICKS_PER_SECOND;
+        let due = frame.is_some() && self.key_at.is_none_or(|at| pts - at >= interval);
+        let control: *mut EncodeCtrl = if due {
+            self.key_at = Some(pts);
+            &mut *self.key
+        } else {
+            ptr::null_mut()
+        };
         loop {
             if self.idle.is_empty() || self.running.len() >= ASYNC_DEPTH as usize {
                 self.collect(sink)?;
@@ -456,7 +482,7 @@ impl VplEncoder {
             let mut task = self.idle.pop().expect("collect returned a task");
             let status = (self.runtime.MFXVideoENCODE_EncodeFrameAsync)(
                 self.session,
-                ptr::null_mut(),
+                control.cast(),
                 surface,
                 &mut task.stream,
                 &mut task.sync,
@@ -511,6 +537,14 @@ impl Encoder for VplEncoder {
     }
 
     fn encode(&mut self, surface: usize, pts: i64, sink: Sink<'_>) -> Result<(), Error> {
+        if self.codec != VideoCodec::Av1 {
+            // A packet is decoded when the frame `REORDER` places before it is
+            // shown, so that every picture is ready in time.
+            if self.last.is_none() {
+                self.decode_times.extend((1..=REORDER).rev().map(|n| pts - n * self.frame_ticks));
+            }
+            self.decode_times.push_back(pts);
+        }
         self.last = Some(surface);
         // SAFETY: `submit` keeps everything alive that the runtime refers to.
         unsafe { self.submit(Some(surface), pts, sink).map(|_| ()) }

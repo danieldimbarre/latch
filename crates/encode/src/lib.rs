@@ -85,7 +85,8 @@ pub trait Encoder {
     fn free_surface(&self) -> Option<usize>;
 
     /// Submits a surface. Finished access units are passed to `sink`, usually
-    /// those of earlier frames.
+    /// those of earlier frames. Frames need not be evenly spaced: key frames
+    /// come every two seconds all the same.
     fn encode(&mut self, surface: usize, pts: i64, sink: Sink<'_>) -> Result<(), Error>;
 
     /// Finishes all pending frames.

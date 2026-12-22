@@ -183,6 +183,22 @@ pub struct Av1ScreenContentTools {
 }
 
 #[repr(C)]
+pub struct EncodeCtrl {
+    pub Header: ExtBuffer,
+    pub reserved: [u32; 4],
+    pub reserved1: u16,
+    pub MfxNalUnitType: u16,
+    pub SkipFrame: u16,
+    pub QP: u16,
+    pub FrameType: u16,
+    pub NumExtParam: u16,
+    pub NumPayload: u16,
+    pub reserved2: u16,
+    pub ExtParam: *mut *mut ExtBuffer,
+    pub Payload: *mut c_void,
+}
+
+#[repr(C)]
 pub struct Bitstream {
     pub reserved: [u32; 6],
     pub DecodeTimeStamp: i64,
@@ -256,6 +272,7 @@ zeroed!(
     VideoSignalInfo,
     Av1BitstreamParam,
     Av1ScreenContentTools,
+    EncodeCtrl,
     Bitstream,
     InitializationParam,
     FrameAllocRequest,
@@ -289,6 +306,8 @@ const _: () = {
     assert!(size_of::<VideoSignalInfo>() == 20);
     assert!(size_of::<Av1BitstreamParam>() == 72);
     assert!(size_of::<Av1ScreenContentTools>() == 32);
+    assert!(size_of::<EncodeCtrl>() == 56);
+    assert!(offset_of!(EncodeCtrl, FrameType) == 32);
     assert!(size_of::<Bitstream>() == 72);
     assert!(offset_of!(Bitstream, Data) == 40);
     assert!(offset_of!(Bitstream, FrameType) == 62);
@@ -313,6 +332,8 @@ pub const RATECONTROL_CQP: u16 = 3;
 pub const B_REF_PYRAMID: u16 = 2;
 pub const SCENARIO_GAME_STREAMING: u16 = 7;
 pub const FRAMETYPE_IDR: u16 = 0x80;
+/// An intra picture that others refer to and that resets the decoder.
+pub const FRAMETYPE_KEY: u16 = FRAMETYPE_IDR | 0x40 | 0x01;
 
 pub const ERR_UNSUPPORTED: i32 = -3;
 pub const ERR_MORE_DATA: i32 = -10;
