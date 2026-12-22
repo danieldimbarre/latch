@@ -2,7 +2,7 @@
 //! system events, and decides when to record. It sleeps until one arrives.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::VecDeque,
     path::{Path, PathBuf},
     process::Child,
@@ -22,9 +22,10 @@ use windows::{
             LibraryLoader::GetModuleHandleW,
             Power::{POWERBROADCAST_SETTING, RegisterPowerSettingNotification},
             RemoteDesktop::{NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification},
+            Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy},
             SystemServices::GUID_CONSOLE_DISPLAY_STATE,
-        },
             Threading::GetCurrentThreadId,
+        },
         UI::{
             Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent},
             Input::KeyboardAndMouse::{
@@ -81,20 +82,22 @@ thread_local! {
     /// a message loop of its own, so handling messages right away would
     /// re-enter [`App`].
     static EVENTS: RefCell<VecDeque<Event>> = const { RefCell::new(VecDeque::new()) };
+    /// Clips that are being written.
+    static SAVING: Cell<u32> = const { Cell::new(0) };
     static TASKBAR_CREATED: u32 = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
 }
 
 fn emit(event: Event) {
     EVENTS.with_borrow_mut(|events| events.push_back(event));
-}
-
-unsafe extern "system" fn procedure(
     // Power broadcasts and changes of the active window arrive inside of
     // `GetMessageW`, which would keep waiting for a message that was posted.
     // SAFETY: posts to the calling thread.
     let _ = unsafe {
         PostThreadMessageW(GetCurrentThreadId(), WM_NULL, WPARAM::default(), LPARAM::default())
     };
+}
+
+unsafe extern "system" fn procedure(
     window: HWND,
     message: u32,
     wparam: WPARAM,
@@ -130,6 +133,8 @@ unsafe extern "system" fn procedure(
             return LRESULT(1);
         }
         WM_CLOSE => emit(Event::Quit),
+        // Windows shows the reason and waits, or the user shuts down anyway.
+        WM_QUERYENDSESSION => return LRESULT((SAVING.get() == 0) as isize),
         m if m == TASKBAR_CREATED.with(|m| *m) => emit(Event::TaskbarCreated),
         _ => return DefWindowProcW(window, message, wparam, lparam),
     }
@@ -282,9 +287,22 @@ impl App {
             }
             while let Some(event) = EVENTS.with_borrow_mut(VecDeque::pop_front) {
                 if !self.handle(event) {
-                    return;
+                    return self.finish_saves();
                 }
             }
+        }
+    }
+
+    /// A clip that is being written dies with the process.
+    fn finish_saves(&mut self) {
+        self.recorder.stop();
+        if SAVING.get() > 0 {
+            log!("waiting for a clip");
+            self.tray.tip("Latch: terminando de salvar o clipe");
+        }
+        while SAVING.get() > 0 {
+            let Ok(result) = self.saves.1.recv() else { return };
+            self.saved(result);
         }
     }
 
@@ -425,6 +443,11 @@ impl App {
     fn bind_hotkeys(&mut self) {
         let keys = &self.config.hotkeys;
         let mut taken = Vec::new();
+        // All of them first, because a key may move from one to another.
+        for id in 1..=3 {
+            // SAFETY: the window belongs to this thread.
+            let _ = unsafe { UnregisterHotKey(Some(self.window), id) };
+        }
         for (id, text) in [(1, &keys.save), (2, &keys.save_short), (3, &keys.toggle)] {
             // SAFETY: the window belongs to this thread.
             unsafe {
@@ -449,12 +472,10 @@ impl App {
         if self.config.save.game_folders {
             folder.push(&name);
         }
-        // All of them first, because a key may move from one to another.
-        for id in 1..=3 {
-            // SAFETY: the window belongs to this thread.
-            let _ = unsafe { UnregisterHotKey(Some(self.window), id) };
-        }
         let (sender, waker) = (self.saves.0.clone(), Waker::new(self.window));
+        SAVING.set(SAVING.get() + 1);
+        // SAFETY: the window belongs to this thread.
+        let _ = unsafe { ShutdownBlockReasonCreate(self.window, w!("Salvando um clipe")) };
         self.recorder.save(ClipRequest { seconds, folder, name }, move |result| {
             let _ = sender.send(result);
             waker.wake();
@@ -462,6 +483,11 @@ impl App {
     }
 
     fn saved(&mut self, result: Saved) {
+        SAVING.set(SAVING.get() - 1);
+        if SAVING.get() == 0 {
+            // SAFETY: the window belongs to this thread.
+            let _ = unsafe { ShutdownBlockReasonDestroy(self.window) };
+        }
         if self.config.save.sound {
             sound::play(result.is_ok());
         }
