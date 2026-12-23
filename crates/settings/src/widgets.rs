@@ -271,13 +271,25 @@ pub fn segments<T: PartialEq + Copy>(
     options: &[(T, &str)],
     possible: impl Fn(T) -> bool,
 ) {
+    let why = "Esta placa de vídeo não grava nesse formato";
+    segments_or(ui, value, options, possible, why);
+}
+
+/// [`segments`] for options that something else rules out, as `why` says.
+pub fn segments_or<T: PartialEq + Copy>(
+    ui: &mut Ui,
+    value: &mut T,
+    options: &[(T, &str)],
+    possible: impl Fn(T) -> bool,
+    why: &str,
+) {
     let options: Vec<_> = options.iter().map(|o| (o.0, o.1, "")).collect();
-    cells(ui, HEIGHT, value, &options, possible);
+    cells(ui, HEIGHT, value, &options, possible, why);
 }
 
 /// The same for the choice that a page is about, with a word on each option.
 pub fn tiles<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, &str, &str)]) {
-    cells(ui, 84.0, value, options, |_| true);
+    cells(ui, 84.0, value, options, |_| true, "");
 }
 
 /// The mark slides from the old choice to the new one.
@@ -287,6 +299,7 @@ fn cells<T: PartialEq + Copy>(
     value: &mut T,
     options: &[(T, &str, &str)],
     possible: impl Fn(T) -> bool,
+    why: &str,
 ) {
     let (rect, whole) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
     let width = rect.width() / options.len() as f32;
@@ -353,7 +366,7 @@ fn cells<T: PartialEq + Copy>(
         if enabled {
             finish(ui, response, cell(i), 4);
         } else if ui.is_enabled() {
-            response.on_hover_text("Esta placa de vídeo não grava nesse formato");
+            response.on_hover_text(why);
         }
     }
 }

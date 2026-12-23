@@ -6,9 +6,9 @@ use std::path::PathBuf;
 
 use eframe::egui::{self, CursorIcon, Key, Sense, Ui, WidgetInfo, pos2, vec2};
 use latch_core::{
-    config::{BufferMode, Codec, Config, EncoderPath, Quality, RecordWhen},
+    config::{BufferMode, Codec, Config, EncoderPath, Quality, RecordWhen, Resolution},
     hotkey::Hotkey,
-    ipc::{Request, State},
+    ipc::{Monitor, Request, State},
 };
 
 use crate::{
@@ -20,8 +20,8 @@ use crate::{
     theme::{DIM, TEXT, WARN, strong, text},
     widgets::{
         Field, HEIGHT, Kind, Look, Moved, Pressed, Row, Slider, amount, begin_page, button,
-        button_width, end_page, field, fold, headline, link, list, note, segments, sentence,
-        slider, tiles, typed,
+        button_width, end_page, field, fold, headline, link, list, note, segments, segments_or,
+        sentence, slider, tiles, typed,
     },
 };
 
@@ -354,6 +354,8 @@ fn video(app: &mut App, ui: &mut Ui, state: &State) {
     let fps_waits = of_video(|to, from| to.capture.fps = from.capture.fps);
     let monitor_waits = of_video(|to, from| to.capture.monitor.clone_from(&from.capture.monitor));
     let cursor_waits = of_video(|to, from| to.capture.cursor = from.capture.cursor);
+    let size_waits = of_video(|to, from| to.video.resolution = from.video.resolution);
+    let stretch_waits = of_video(|to, from| to.video.stretch = from.video.stretch);
     let codec_waits = of_video(|to, from| to.video.codec = from.video.codec);
     let path_waits = of_video(|to, from| to.video.encoder = from.video.encoder);
     let ten_waits = of_video(|to, from| to.video.ten_bit = from.video.ten_bit);
@@ -388,6 +390,36 @@ fn video(app: &mut App, ui: &mut Ui, state: &State) {
         let options: Vec<_> = rates.iter().map(|r| (r.0, r.1.as_str())).collect();
         segments(ui, &mut capture.fps, &options, |_| true);
     });
+    let hint = "Da tela usa o tamanho dela quando a gravação começa. Esticar pede um tamanho fixo.";
+    Row::new("Tamanho do vídeo", hint).waits(size_waits).show(ui, |ui| {
+        let options = [
+            (Resolution::Screen, "Da tela"),
+            (Resolution::P720, "720p"),
+            (Resolution::P1080, "1080p"),
+            (Resolution::P1440, "1440p"),
+        ];
+        let stretch = video.stretch;
+        let possible = |size| !stretch || size != Resolution::Screen;
+        let why = "Com Esticar, o vídeo precisa de um tamanho fixo";
+        segments_or(ui, &mut video.resolution, &options, possible, why);
+    });
+    let hint = "Para um jogo esticado, como em 1440 × 1080. Preenche o vídeo em qualquer formato.";
+    Row::new("Imagem em outro formato", hint).waits(stretch_waits).show(ui, |ui| {
+        let options = [(false, "Barras pretas"), (true, "Esticar")];
+        segments(ui, &mut video.stretch, &options, |_| true);
+    });
+    // A size that follows the screen would take the shape of the game, which
+    // leaves nothing to stretch.
+    if video.stretch && video.resolution == Resolution::Screen {
+        let chosen = |m: &&Monitor| match capture.monitor.is_empty() {
+            true => m.primary,
+            false => m.id == capture.monitor,
+        };
+        let screen = state.monitors.iter().find(chosen).map(|m| (m.width, m.height));
+        let sizes = [Resolution::P720, Resolution::P1080, Resolution::P1440];
+        let same = sizes.into_iter().find(|size| size.size() == screen);
+        video.resolution = same.unwrap_or(Resolution::P1080);
+    }
     Row::new("Monitor", "").waits(monitor_waits).show(ui, |ui| {
         let main = state.monitors.iter().find(|m| m.primary);
         let main = main
