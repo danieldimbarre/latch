@@ -36,6 +36,8 @@ A conclusão guiou o resto: otimizar o código em Rust não muda nada. Só ajuda
 | Reservar o arquivo do buffer em passos | Um terço do custo de CPU por bloco na primeira volta. A velocidade é a mesma |
 | Devolver a memória da inicialização após 10 s | Memória residente de 179 para 13 MB, sem contar o buffer |
 | Desligar as threads internas do Direct3D | Pior quadro de 3,6 ms, contra 6 a 7 ms |
+| Salvar um clipe longo de cada vez e juntar os pedidos que esperam | Oito pedidos em menos de dois minutos levaram de 67 a 144 s cada, porque dividiam o mesmo disco. Detalhes em [Salvar um clipe](#salvar-um-clipe) |
+| Copiar o clipe em pedaços de 4 MB, lendo um enquanto grava o outro | De 137 para 160 a 165 MB/s no mesmo SSD SATA |
 
 ## Testado e descartado
 
@@ -53,6 +55,12 @@ A conclusão guiou o resto: otimizar o código em Rust não muda nada. Só ajuda
 | Aceitar também RGBA na Desktop Duplication | Com um jogo que desenha em RGBA, o Windows entregou BGRA nos dois casos, com o mesmo FPS e os mesmos quadros |
 | Escrever o buffer sempre com prioridade de disco normal | Não é preciso. Basta mudar para a normal quando há atraso, e o jogo continua na frente no resto do tempo |
 | Prealocar o arquivo inteiro do buffer | Mesma velocidade que reservar em passos, ocupando o espaço desde o início |
+| Copiar o clipe em pedaços de 32 MB | Entre empate e 5 % mais rápido que 4 MB. Outro programa que lê do mesmo disco espera até 92 ms, contra 28 ms, e o clipe usa 64 MB de memória, contra 8 MB |
+| Deixar o buffer em um disco diferente do disco dos clipes | Salvar fica mais rápido (5,8 s para 2.200 MB, de um NVMe para o SATA), mas o disco rápido costuma ser o do jogo, e o buffer grava nele o tempo todo. O padrão é o disco dos clipes |
+| Transformar o arquivo do buffer no próprio clipe, sem copiar | O buffer dá a volta, então o fim do vídeo fica antes do começo no arquivo. O leitor de MP4 do Windows não entregou nenhum quadro de um arquivo assim, ou travou. Pelo código-fonte, o Chromium descarta o áudio depois do salto |
+| O mesmo, com uma lista de edição que põe as partes em ordem | O leitor do Windows tocou 40 s de um vídeo de 20 s |
+| O mesmo, com um arquivo que só cresce e solta o começo | O clipe teria o tamanho aparente de toda a sessão, e copiar ou enviar mandaria os zeros junto |
+| Clonar blocos entre arquivos | Só existe em ReFS, não em NTFS |
 | `target-cpu=native` | Só afeta o 1 % que é código do Latch e impediria o programa de rodar em outros PCs |
 | Ajustes extras de QP por tipo de quadro | Pior qualidade pelo mesmo tamanho |
 | QVBR, LA_ICQ, ROI, dirty rects, `SkipFrame` e HyperEncode em AV1 | O driver recusa ou ignora. Vale repetir após uma atualização |
@@ -98,6 +106,23 @@ Uma gravação de 20 minutos em modo misto com só 64 MB de memória para o buff
 | Clipe de 1.264 MB | Salvo em 1,8 s |
 | Duração do vídeo | 1.201,15 s |
 | Diferença entre som e imagem | 34,0 ms no começo, 33,7 ms no fim |
+
+## Salvar um clipe
+
+Um replay de 20 minutos tem uns 2,2 GB, e salvar é copiar isso. O limite é o disco. Medido com o buffer e os clipes no mesmo SSD SATA de entrada (WD Green de 240 GB):
+
+| | Antes | Agora |
+|---|---|---|
+| 2.200 MB, um pedido | 16,5 a 17,6 s em uso real | 15,8 s |
+| 700 MB, só a cópia, rodadas alternadas | 6,0 a 6,7 s | 3,9 a 4,4 s |
+| 700 MB, quatro pedidos em 3 s: primeiro clipe pronto | 15,1 s | 6,0 s |
+| 700 MB, quatro pedidos em 3 s: tudo pronto | 19,0 s | 10,4 s |
+| 700 MB, quatro pedidos em 3 s: arquivos | 4 | 2 |
+
+- **Juntar não perde nada.** Um pedido em espera só dá lugar a outro mais novo se um clipe anterior já mostra o trecho que sobraria. Jogo, pasta e duração também precisam ser iguais. Senão, cada um vira um arquivo.
+- **O pedido mais antigo da fila espera o clipe atual terminar.** Se a gravação falhar, ele ainda tem o trecho e é gravado em seguida.
+- **Clipes de até 256 MB têm uma fila própria.** Eles não esperam os longos.
+- **Os números oscilam.** Os pedidos seguidos têm uma medição de cada. Depois de alguns gigabytes seguidos, este SSD grava bem mais devagar: um segundo clipe de 2.200 MB, logo atrás do primeiro, levou 23 s.
 
 ## Impacto no jogo
 
