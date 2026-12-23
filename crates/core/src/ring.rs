@@ -31,8 +31,9 @@ use crate::media::{Packet, TICKS_PER_SECOND};
 pub const BLOCK_SIZE: usize = 1 << 20;
 
 /// Most blocks that a clip reads and writes at once. Two such pieces are in
-/// memory while a clip is saved.
-const PIECE: usize = 32;
+/// memory while a clip is saved. Larger ones are hardly faster, and a game that
+/// reads from the same drive has to wait for them.
+const PIECE: usize = 4;
 
 /// Alignment that satisfies unbuffered I/O on every common drive.
 pub const PAGE: usize = 4096;
@@ -762,7 +763,7 @@ mod tests {
         let store = MemoryStore::default();
         let mut ring = Ring::new(limits(30), 0, true);
         let data = vec![7; BLOCK_SIZE];
-        for n in 0..5 {
+        for n in 0..3 {
             let dts = n * TICKS_PER_SECOND;
             ring.push(Packet { track: 0, key: true, dts, composition_offset: 0, data: &data });
         }
@@ -770,7 +771,7 @@ mod tests {
         let snapshot = ring.snapshot(ring.last_video_dts(), 30).unwrap();
         snapshot
             .for_each_piece(Some(&store), |piece| {
-                assert!(piece[..5 * BLOCK_SIZE].iter().all(|b| *b == 7));
+                assert!(piece[..3 * BLOCK_SIZE].iter().all(|b| *b == 7));
                 assert_eq!(ring.usage().disk_bytes, 0);
                 job.run(&store).unwrap();
                 assert_eq!(ring.usage().disk_bytes, BLOCK_SIZE as u64);
@@ -778,7 +779,7 @@ mod tests {
             })
             .unwrap();
         // The block that moved is still part of the clip.
-        assert!(contents(&snapshot, Some(&store))[..5 * BLOCK_SIZE].iter().all(|b| *b == 7));
+        assert!(contents(&snapshot, Some(&store))[..3 * BLOCK_SIZE].iter().all(|b| *b == 7));
     }
 
     #[test]
