@@ -581,10 +581,9 @@ impl<'a> VideoThread<'a> {
     fn record(&mut self) -> Result<(), String> {
         let mut target =
             Target::open(&self.config.capture.monitor).map_err(|e| format!("captura: {e}"))?;
-        // Encoders want even sizes.
-        let native = (target.monitor.width & !1, target.monitor.height & !1);
-        let size = *self.size.get_or_insert(native);
         let video = &self.config.video;
+        let screen = (target.monitor.width, target.monitor.height);
+        let size = *self.size.get_or_insert_with(|| video.clip_size(screen));
         let settings = Settings {
             codec: video.codec.into(),
             width: size.0,
@@ -637,10 +636,10 @@ impl<'a> VideoThread<'a> {
             }
             if capture.is_none() && Instant::now() >= retry {
                 let cursor = self.config.capture.cursor;
-                match target
-                    .refresh()
-                    .and_then(|()| Duplication::new(&target, size, encoder.surfaces(), cursor))
-                {
+                let stretch = self.config.video.stretch;
+                match target.refresh().and_then(|()| {
+                    Duplication::new(&target, size, stretch, encoder.surfaces(), cursor)
+                }) {
                     Ok(new) => {
                         if let Some(missing) = new.missing() {
                             log!("the driver cannot {missing}");

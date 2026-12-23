@@ -45,6 +45,7 @@ impl Duplication {
     pub fn new(
         target: &Target,
         to: (u32, u32),
+        stretch: bool,
         surfaces: &[ID3D11Texture2D],
         cursor: bool,
     ) -> Result<Self, Error> {
@@ -63,7 +64,8 @@ impl Duplication {
             _ => 0,
         };
         let from = (target.monitor.width, target.monitor.height);
-        let processor = Processor::new(&target.device, &target.context, from, turns, to, surfaces)?;
+        let (device, context) = (&target.device, &target.context);
+        let processor = Processor::new(device, context, from, turns, to, stretch, surfaces)?;
         Ok(Self {
             device: target.device.clone(),
             duplication,

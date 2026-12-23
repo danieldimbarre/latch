@@ -78,13 +78,15 @@ fn clip(size: (i32, i32), to: RECT, bounds: RECT) -> Option<(RECT, RECT)> {
 
 impl Processor {
     /// Prepares conversion from a desktop of size `from` into `surfaces`. Its
-    /// picture needs `turns` quarter turns clockwise to stand upright.
+    /// picture needs `turns` quarter turns clockwise to stand upright. With
+    /// `stretch` it fills them whatever its shape.
     pub fn new(
         device: &ID3D11Device,
         context: &ID3D11DeviceContext,
         from: (u32, u32),
         turns: i32,
         to: (u32, u32),
+        stretch: bool,
         surfaces: &[ID3D11Texture2D],
     ) -> Result<Self> {
         let raw = if turns % 2 == 1 { (from.1, from.0) } else { from };
@@ -107,7 +109,8 @@ impl Processor {
             let mut caps = D3D11_VIDEO_PROCESSOR_CAPS::default();
             enumerator.GetVideoProcessorCaps(&mut caps)?;
             let processor = device.CreateVideoProcessor(&enumerator, 0)?;
-            let area = fit(from, to);
+            let whole = RECT { left: 0, top: 0, right: to.0 as i32, bottom: to.1 as i32 };
+            let area = if stretch { whole } else { fit(from, to) };
             for stream in 0..caps.MaxInputStreams.min(2) {
                 context.VideoProcessorSetStreamColorSpace1(
                     &processor,
@@ -333,7 +336,7 @@ mod tests {
             let output = texture(&target.device, size, DXGI_FORMAT_NV12, ENCODER, None);
             let surfaces = std::slice::from_ref(&output);
             let processor =
-                Processor::new(&target.device, &target.context, size, turns, size, surfaces)
+                Processor::new(&target.device, &target.context, size, turns, size, false, surfaces)
                     .unwrap();
             processor.convert(processor.input(&picture).unwrap(), None, 0).unwrap();
             for at in [(0, 0), (1, 0), (0, 1), (1, 1)] {
@@ -359,8 +362,8 @@ mod tests {
             (0..32 * 32).map(|i| if i % 32 < 16 { 0xffff_ffff } else { 0x80ff_ffff }).collect();
         let shape = texture(device, (32, 32), BGRA, TARGET, Some(&shape));
         let output = texture(device, size, DXGI_FORMAT_NV12, ENCODER, None);
-        let processor =
-            Processor::new(device, context, size, 0, size, std::slice::from_ref(&output)).unwrap();
+        let surfaces = std::slice::from_ref(&output);
+        let processor = Processor::new(device, context, size, 0, size, false, surfaces).unwrap();
         assert!(processor.blends);
         let area = RECT { left: 100, top: 100, right: 132, bottom: 132 };
         let cursor = Some((processor.input(&shape).unwrap(), area));

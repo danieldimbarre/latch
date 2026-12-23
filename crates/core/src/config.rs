@@ -92,6 +92,40 @@ pub enum EncoderPath {
     Windows,
 }
 
+/// Size of the picture in a clip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Resolution {
+    /// The size the screen has when the recording starts.
+    #[serde(rename = "screen")]
+    Screen,
+    #[serde(rename = "720p")]
+    P720,
+    #[serde(rename = "1080p")]
+    P1080,
+    #[serde(rename = "1440p")]
+    P1440,
+}
+
+impl Resolution {
+    /// Width and height, unless the screen decides them.
+    pub fn size(self) -> Option<(u32, u32)> {
+        match self {
+            Self::Screen => None,
+            Self::P720 => Some((1280, 720)),
+            Self::P1080 => Some((1920, 1080)),
+            Self::P1440 => Some((2560, 1440)),
+        }
+    }
+}
+
+impl Video {
+    /// Size of a clip of a screen with `screen` pixels.
+    pub fn clip_size(&self, screen: (u32, u32)) -> (u32, u32) {
+        // Encoders want even sizes.
+        self.resolution.size().unwrap_or((screen.0 & !1, screen.1 & !1))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Video {
@@ -99,6 +133,10 @@ pub struct Video {
     pub encoder: EncoderPath,
     pub quality: Quality,
     pub ten_bit: bool,
+    pub resolution: Resolution,
+    /// Fill the clip with a picture of another shape, such as a game in 4:3,
+    /// instead of putting black bars beside it.
+    pub stretch: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -236,6 +274,8 @@ impl Default for Video {
             encoder: EncoderPath::Auto,
             quality: Quality::High,
             ten_bit: false,
+            resolution: Resolution::Screen,
+            stretch: false,
         }
     }
 }

@@ -24,7 +24,8 @@ fn desktop_ends_up_in_a_clip() {
     let settings =
         Settings { codec: VideoCodec::Av1, width, height, fps: 60, ten_bit: false, quantiser: 80 };
     let mut encoder = open(target.monitor.vendor, &target.device, &settings).unwrap();
-    let mut capture = Duplication::new(&target, (width, height), encoder.surfaces(), true).unwrap();
+    let surfaces = encoder.surfaces();
+    let mut capture = Duplication::new(&target, (width, height), false, surfaces, true).unwrap();
     let mut ring = Ring::new(Limits { seconds: 60, max_bytes: u64::MAX }, 0, false);
     let mut store = |e: Encoded<'_>| {
         ring.push(Packet {
