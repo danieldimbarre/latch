@@ -69,8 +69,9 @@ struct Shared {
     audio: Mutex<Vec<AudioFormat>>,
     /// Number of saves that wait for the present to leave the encoder.
     waiting: AtomicU32,
-    /// Long clips that are being written.
-    saves: Saves,
+    /// Clips that are being written. Short ones do not wait for long ones.
+    short: Saves,
+    long: Saves,
 }
 
 #[derive(Default)]
@@ -173,7 +174,8 @@ impl Recorder {
             disk: Default::default(),
             audio: Default::default(),
             waiting: AtomicU32::new(0),
-            saves: Default::default(),
+            short: Default::default(),
+            long: Default::default(),
         });
         let io = shared.store.clone().map(|store| {
             let owner = Arc::downgrade(&shared);
@@ -280,14 +282,9 @@ impl Recorder {
                 Ok(frozen) => frozen,
                 Err(e) => return done(Err(e)),
             };
-            let short = snapshot.len() <= SHORT;
+            let saves = if snapshot.len() <= SHORT { &shared.short } else { &shared.long };
             let clip = Clip { span, stem, header, snapshot, pressed, done: vec![Box::new(done)] };
-            if short {
-                let result = write_clip(&shared, &clip);
-                clip.done.into_iter().for_each(|done| done(result.clone()));
-            } else {
-                shared.saves.add(clip, |clip| write_clip(&shared, clip));
-            }
+            saves.add(clip, |clip| write_clip(&shared, clip));
         });
     }
 }
@@ -813,7 +810,8 @@ mod tests {
             disk: Default::default(),
             audio: Default::default(),
             waiting: AtomicU32::new(0),
-            saves: Default::default(),
+            short: Default::default(),
+            long: Default::default(),
         })
     }
 

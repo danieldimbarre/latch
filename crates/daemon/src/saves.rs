@@ -4,6 +4,9 @@
 //! more than two minutes each, because they shared the speed of one drive. Now
 //! the first one is written alone. Whoever presses the key again meanwhile gets
 //! one more clip that ends at the last press, not one for every press.
+//!
+//! Until the first one has made it, the oldest waiting clip stays. It is what
+//! still shows the first press if writing fails.
 
 use std::{
     collections::VecDeque,
@@ -38,13 +41,13 @@ pub struct Span {
 
 impl Span {
     /// Whether `later` can take the place of this waiting clip. Nothing may get
-    /// lost, so `running` has to show what only this one would have shown.
-    fn gives_way_to(&self, later: &Span, running: &Span) -> bool {
-        running.request == self.request
+    /// lost, so `earlier` has to show what only this one would have shown.
+    fn gives_way_to(&self, later: &Span, earlier: &Span) -> bool {
+        earlier.request == self.request
             && self.request == later.request
-            && running.start <= self.start
+            && earlier.start <= self.start
             && self.end <= later.end
-            && later.start <= running.end
+            && later.start <= earlier.end
     }
 }
 
@@ -63,24 +66,45 @@ pub struct Clip {
 
 #[derive(Default)]
 struct State {
-    running: Option<Span>,
+    running: bool,
+    /// Sorted by their end.
     waiting: VecDeque<Clip>,
 }
 
 impl State {
-    fn wait(&mut self, mut clip: Clip) {
-        if let (Some(running), Some(last)) = (&self.running, self.waiting.back_mut()) {
-            // Presses in quick succession can arrive here in any order.
-            if clip.span.end < last.span.end {
-                std::mem::swap(last, &mut clip);
-            }
-            if last.span.gives_way_to(&clip.span, running) {
-                clip.done.append(&mut last.done);
-                *last = clip;
-                return;
+    fn wait(&mut self, clip: Clip) {
+        // Presses in quick succession can arrive here in any order.
+        let at = self.waiting.partition_point(|other| other.span.end <= clip.span.end);
+        self.waiting.insert(at, clip);
+        let mut at = 1;
+        while at + 1 < self.waiting.len() {
+            let [earlier, this, later] = [at - 1, at, at + 1].map(|i| &self.waiting[i].span);
+            if this.gives_way_to(later, earlier) {
+                self.join(at);
+            } else {
+                at += 1;
             }
         }
-        self.waiting.push_back(clip);
+    }
+
+    /// Hands the callbacks of a waiting clip to the one behind it.
+    fn join(&mut self, at: usize) {
+        if let Some(clip) = self.waiting.remove(at) {
+            self.waiting[at].done.extend(clip.done);
+        }
+    }
+
+    /// The clip to write next, after `written` has been saved.
+    fn next(&mut self, written: Option<&Span>) -> Option<Clip> {
+        while let (Some(written), Some(first), Some(second)) =
+            (written, self.waiting.front(), self.waiting.get(1))
+            && first.span.gives_way_to(&second.span, written)
+        {
+            self.join(0);
+        }
+        let next = self.waiting.pop_front();
+        self.running = next.is_some();
+        next
     }
 }
 
@@ -93,10 +117,10 @@ impl Saves {
     pub fn add(&self, clip: Clip, write: impl Fn(&Clip) -> Saved) {
         let mut next = {
             let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-            if state.running.is_some() {
+            if state.running {
                 return state.wait(clip);
             }
-            state.running = Some(clip.span.clone());
+            state.running = true;
             Some(clip)
         };
         while let Some(clip) = next {
@@ -105,8 +129,7 @@ impl Saves {
                 done(result.clone());
             }
             let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-            next = state.waiting.pop_front();
-            state.running = next.as_ref().map(|clip| clip.span.clone());
+            next = state.next(result.is_ok().then_some(&clip.span));
         }
     }
 }
@@ -118,7 +141,11 @@ mod tests {
         media::{Packet, TICKS_PER_SECOND},
         ring::{Limits, Ring},
     };
-    use std::sync::{Arc, mpsc};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+        mpsc,
+    };
 
     fn request() -> ClipRequest {
         ClipRequest { seconds: None, folder: "clips".into(), name: "Game".into() }
@@ -169,9 +196,9 @@ mod tests {
         }
     }
 
-    /// Presses `keys` while the first clip is being written. Returns what was
-    /// written and what everybody was told.
-    fn press(keys: &[(i64, i64)], fail: bool) -> (Vec<String>, Vec<(i64, Saved)>) {
+    /// Presses `keys` while the first clip is being written. The first `failures`
+    /// clips fail. Returns what was tried and what everybody was told.
+    fn press(keys: &[(i64, i64)], failures: usize) -> (Vec<String>, Vec<(i64, Saved)>) {
         let saves = Arc::new(Saves::default());
         let (told, answers) = mpsc::channel();
         let (written, files) = mpsc::channel();
@@ -180,15 +207,19 @@ mod tests {
             clip(start, end, move |result| told.send((end, result)).unwrap())
         };
         let waiting = Mutex::new(keys[1..].iter().map(make).collect::<Vec<_>>());
+        let left = AtomicUsize::new(failures);
         saves.add(make(&keys[0]), |clip| {
             for later in waiting.lock().unwrap().drain(..) {
                 saves.add(later, |_| panic!("two clips are written at once"));
             }
             written.send(clip.stem.clone()).unwrap();
-            if fail { Err("full".into()) } else { Ok(clip.stem.clone().into()) }
+            match left.try_update(Relaxed, Relaxed, |left| left.checked_sub(1)) {
+                Ok(_) => Err("full".into()),
+                Err(_) => Ok(clip.stem.clone().into()),
+            }
         });
         drop((told, written));
-        assert!(saves.0.lock().unwrap().running.is_none());
+        assert!(!saves.0.lock().unwrap().running);
         (files.try_iter().collect(), answers.try_iter().collect())
     }
 
@@ -196,7 +227,7 @@ mod tests {
     fn presses_during_a_save_become_one_clip() {
         // The third and fourth press overtook each other.
         let keys = [(0, 1200), (5, 1205), (15, 1215), (10, 1210), (100, 1300)];
-        let (files, mut answers) = press(&keys, false);
+        let (files, mut answers) = press(&keys, 0);
         assert_eq!(files, ["0-1200", "100-1300"]);
         answers.sort_by_key(|(end, _)| *end);
         let expected = [1200, 1205, 1210, 1215, 1300]
@@ -206,16 +237,26 @@ mod tests {
 
     #[test]
     fn everybody_hears_of_a_failure() {
-        let (files, answers) = press(&[(0, 1200), (5, 1205), (15, 1215)], true);
-        assert_eq!(files.len(), 2);
+        let (files, answers) = press(&[(0, 1200), (5, 1205), (15, 1215)], usize::MAX);
+        assert_eq!(files.len(), 3);
         assert_eq!(answers.len(), 3);
         assert!(answers.iter().all(|(_, result)| result == &Err("full".into())));
     }
 
     #[test]
+    fn a_failure_does_not_cost_what_the_waiting_clips_show() {
+        // Without 5-1205 the seconds from 5 to 100 would be gone.
+        let keys = [(0, 1200), (5, 1205), (15, 1215), (100, 1300)];
+        let (files, answers) = press(&keys, 1);
+        assert_eq!(files, ["0-1200", "5-1205", "100-1300"]);
+        assert_eq!(answers.len(), 4);
+        assert_eq!(answers.iter().filter(|(_, result)| result.is_err()).count(), 1);
+    }
+
+    #[test]
     fn clips_that_do_not_overlap_are_all_written() {
         // The recording was paused in between.
-        let (files, answers) = press(&[(0, 1200), (5, 1205), (3000, 4200)], false);
+        let (files, answers) = press(&[(0, 1200), (5, 1205), (3000, 4200)], 0);
         assert_eq!(files, ["0-1200", "5-1205", "3000-4200"]);
         assert_eq!(answers.len(), 3);
     }
