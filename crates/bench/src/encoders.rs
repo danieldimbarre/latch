@@ -42,7 +42,7 @@ pub fn run(
     tell: &mut dyn FnMut(f32, Codec, EncoderPath),
 ) -> Result<(Target, Vec<Trial>), String> {
     let target = Target::open(&config.capture.monitor).map_err(|e| e.to_string())?;
-    let size = (target.monitor.width & !1, target.monitor.height & !1);
+    let size = config.video.clip_size((target.monitor.width, target.monitor.height));
     let film = Film::new(&target, size).map_err(|e| e.to_string())?;
     let clock = Clock::new();
     let candidates: Vec<_> = [Codec::Av1, Codec::Hevc, Codec::H264]

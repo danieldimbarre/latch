@@ -96,10 +96,11 @@ fn measure(config: &Config, tell: &mut dyn FnMut(Event)) -> Result<Report, Strin
         true => &config.save.dir,
         false => &config.buffer.dir,
     };
+    let (width, height) = config.video.clip_size((target.monitor.width, target.monitor.height));
     Ok(Report {
         gpu: target.monitor.gpu.clone(),
-        width: target.monitor.width,
-        height: target.monitor.height,
+        width,
+        height,
         fps: config.capture.fps,
         trials,
         disk: disk::measure(folder),
