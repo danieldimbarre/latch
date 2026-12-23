@@ -488,7 +488,13 @@ pub fn spaced(shortcut: &str) -> String {
 
 /// What the keys of one frame say to a shortcut field that waits: a shortcut,
 /// `Some(None)` to keep the old one, or `None` to go on waiting.
-fn answer(events: &[egui::Event]) -> Option<Option<Hotkey>> {
+fn answer(events: &[egui::Event], down: impl Fn(Key) -> bool) -> Option<Option<Hotkey>> {
+    // Down now, or at some point of this frame.
+    let held = |wanted: Key| {
+        down(wanted)
+            || events.iter().any(|e| matches!(e, egui::Event::Key { key, .. } if *key == wanted))
+    };
+    let (right_alt, win) = (held(Key::AltRight), held(Key::SuperLeft) || held(Key::SuperRight));
     events.iter().find_map(|event| {
         let &egui::Event::Key { key, physical_key, pressed, modifiers: m, .. } = event else {
             return None;
@@ -501,7 +507,16 @@ fn answer(events: &[egui::Event]) -> Option<Option<Hotkey>> {
         if key == Key::Escape {
             return Some(None);
         }
-        let prefix = [(m.ctrl, "Ctrl+"), (m.alt, "Alt+"), (m.shift, "Shift+")];
+        // For AltGr, the right Alt of many layouts, the window library reports
+        // neither Ctrl nor Alt. Windows sees both, and the key alone would be
+        // taken from every program.
+        let altgr = right_alt && !m.alt;
+        let prefix = [
+            (m.ctrl || altgr, "Ctrl+"),
+            (m.alt || altgr, "Alt+"),
+            (m.shift, "Shift+"),
+            (win, "Win+"),
+        ];
         let prefix: String = prefix.iter().filter(|m| m.0).map(|m| m.1).collect();
         // With Shift the digit row reports symbols, so its place names the key.
         let digit = physical_key.filter(|k| k.name().bytes().all(|b| b.is_ascii_digit()));
@@ -515,7 +530,7 @@ fn hotkey(app: &mut App, ui: &mut Ui, state: &State, index: usize, name: &str, h
     let waiting = app.capturing == Some(index);
     let shortcuts = &mut app.draft.hotkeys;
     let all = [&mut shortcuts.save, &mut shortcuts.save_short, &mut shortcuts.toggle];
-    if waiting && let Some(chosen) = ui.input(|i| answer(&i.events)) {
+    if waiting && let Some(chosen) = ui.input(|i| answer(&i.events, |k| i.keys_down.contains(&k))) {
         app.capturing = None;
         if let Some(new) = chosen {
             *all[index] = new.to_string();
@@ -598,7 +613,8 @@ mod tests {
         };
         let down = |key, m| event(key, None, true, m);
         let up = |key, m| event(key, None, false, m);
-        let said = |events: &[egui::Event]| answer(events).map(|a| a.map(|h| h.to_string()));
+        let said =
+            |events: &[egui::Event]| answer(events, |_| false).map(|a| a.map(|h| h.to_string()));
         let takes = |events: &[egui::Event], text: &str| {
             assert_eq!(said(events), Some(Some(text.into())), "{text}");
         };
@@ -617,6 +633,14 @@ mod tests {
         // Shift turns a digit into a symbol.
         let symbol = event(Key::Exclamationmark, Some(Key::Num1), true, SHIFT);
         takes(&[symbol], "Shift+1");
+        // AltGr hides Ctrl and Alt, in the frame of the key or before it. A right
+        // Alt that is only Alt stays one.
+        takes(&[down(Key::AltRight, NONE), down(Key::X, NONE)], "Ctrl+Alt+X");
+        let before = answer(&[down(Key::X, NONE)], |k| k == Key::AltRight);
+        assert_eq!(before.flatten().map(|h| h.to_string()), Some("Ctrl+Alt+X".into()));
+        takes(&[down(Key::AltRight, ALT), down(Key::X, ALT)], "Alt+X");
+        takes(&[down(Key::SuperLeft, NONE), down(Key::J, NONE)], "Win+J");
+        assert_eq!(said(&[down(Key::AltRight, NONE)]), None);
         // The key that opened the field, and keys without a name, change nothing.
         assert_eq!(said(&[up(Key::Space, NONE)]), None);
         assert_eq!(said(&[down(Key::Comma, ALT)]), None);
