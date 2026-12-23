@@ -8,6 +8,7 @@ mod foreground;
 mod installer;
 mod log;
 mod recorder;
+mod saves;
 mod server;
 mod sound;
 mod store;

@@ -17,7 +17,7 @@ use latch_capture::{Duplication, Grab, Target};
 use latch_core::{
     config::{BufferMode, Config, EncoderPath},
     media::{AudioFormat, Epoch, Packet, TICKS_PER_SECOND, VideoFormat},
-    ring::{BlockStore, Limits, Ring, SpillJob},
+    ring::{BlockStore, Limits, Ring, Snapshot, SpillJob},
 };
 use latch_encode::{Backend, Encoded, Encoder, Settings};
 use windows::{
@@ -32,7 +32,11 @@ use windows::{
     core::w,
 };
 
-use crate::{clip, log, store::DiskStore};
+use crate::{
+    clip, log,
+    saves::{Clip, ClipRequest, Saved, Saves, Span},
+    store::DiskStore,
+};
 
 const MB: u64 = 1 << 20;
 /// A static picture is still encoded this often, so that a clip never ends
@@ -48,6 +52,8 @@ const SETTLED: i64 = 10;
 /// What helps when a laptop starts Latch on the wrong GPU.
 const OTHER_GPU: &str = "o Windows abriu o Latch na outra placa de vídeo. Em Configurações, \
     Tela, Elementos gráficos, escolha economia de energia para o Latch";
+/// Clips up to this size do not wait for longer ones. They take about a second.
+const SHORT: u64 = 256 * MB;
 /// Blocks of one megabyte that may wait for the disk.
 const BACKLOG: usize = 8;
 
@@ -63,6 +69,8 @@ struct Shared {
     audio: Mutex<Vec<AudioFormat>>,
     /// Number of saves that wait for the present to leave the encoder.
     waiting: AtomicU32,
+    /// Long clips that are being written.
+    saves: Saves,
 }
 
 #[derive(Default)]
@@ -134,15 +142,6 @@ pub struct Recorder {
     io: Option<JoinHandle<()>>,
 }
 
-/// What to save and where.
-pub struct ClipRequest {
-    /// The whole buffer if missing.
-    pub seconds: Option<u32>,
-    pub folder: PathBuf,
-    /// Game or program the clip is named after.
-    pub name: String,
-}
-
 impl Recorder {
     pub fn new(config: &Config, buffer_folder: &std::path::Path) -> Self {
         let store = match config.buffer.mode {
@@ -174,6 +173,7 @@ impl Recorder {
             disk: Default::default(),
             audio: Default::default(),
             waiting: AtomicU32::new(0),
+            saves: Default::default(),
         });
         let io = shared.store.clone().map(|store| {
             let owner = Arc::downgrade(&shared);
@@ -268,12 +268,27 @@ impl Recorder {
         done: impl FnOnce(Result<PathBuf, String>) + Send + 'static,
     ) {
         // The clip ends at the moment of the key press, not when the encoder
-        // or this thread gets around to it.
+        // or this thread gets around to it. Its name tells the same moment.
         let now = self.shared.epoch.ticks(counter());
+        let pressed = Instant::now();
+        let stem = clip::stem(&request.name);
         let end = self.is_running().then_some(now);
         let shared = self.shared.clone();
         let frame_ticks = TICKS_PER_SECOND / self.config.capture.fps as i64;
-        spawn("save", move || done(save(&shared, &request, end, frame_ticks)));
+        spawn("save", move || {
+            let (span, header, snapshot) = match freeze(&shared, request, end, frame_ticks) {
+                Ok(frozen) => frozen,
+                Err(e) => return done(Err(e)),
+            };
+            let short = snapshot.len() <= SHORT;
+            let clip = Clip { span, stem, header, snapshot, pressed, done: vec![Box::new(done)] };
+            if short {
+                let result = write_clip(&shared, &clip);
+                clip.done.into_iter().for_each(|done| done(result.clone()));
+            } else {
+                shared.saves.add(clip, |clip| write_clip(&shared, clip));
+            }
+        });
     }
 }
 
@@ -294,12 +309,14 @@ fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> JoinHandle<()> {
         .expect("Windows refused to start a thread")
 }
 
-fn save(
+/// Takes what belongs to the clip out of the ring. Afterwards the recording can
+/// go on, or even end, however long the clip waits for its turn.
+fn freeze(
     shared: &Shared,
-    request: &ClipRequest,
+    request: ClipRequest,
     end: Option<i64>,
     frame_ticks: i64,
-) -> Result<PathBuf, String> {
+) -> Result<(Span, Vec<u8>, Snapshot), String> {
     let started = Instant::now();
     if let Some(end) = end {
         shared.waiting.fetch_add(1, Relaxed);
@@ -310,13 +327,16 @@ fn save(
         }
         shared.waiting.fetch_sub(1, Relaxed);
     }
-    let snapshot = {
+    let (video, snapshot, end) = {
+        // Both at once, because another encoder may take over at any time.
+        let video = shared.video.lock().unwrap();
         let ring = shared.ring.lock().unwrap();
         let end = end.unwrap_or(i64::MAX).min(ring.last_video_dts());
-        ring.snapshot(end, request.seconds.unwrap_or(ring.limits().seconds))
-    }
-    .ok_or("ainda não há nada gravado")?;
-    let video = shared.video.lock().unwrap().format.clone().ok_or("o encoder não iniciou")?;
+        let snapshot = ring.snapshot(end, request.seconds.unwrap_or(ring.limits().seconds));
+        (video.format.clone(), snapshot, end)
+    };
+    let snapshot = snapshot.ok_or("ainda não há nada gravado")?;
+    let video = video.ok_or("o encoder não iniciou")?;
     let audio = shared.audio.lock().unwrap().clone();
     let movie = latch_mux::Movie {
         video: &video,
@@ -326,17 +346,28 @@ fn save(
         title: &request.name,
     };
     let header = latch_mux::header(&movie, &snapshot).ok_or("cabeçalho de vídeo inválido")?;
+    Ok((Span { request, start: snapshot.start, end }, header, snapshot))
+}
 
-    std::fs::create_dir_all(&request.folder)
-        .map_err(|e| format!("{}: {e}", request.folder.display()))?;
-    let needed = header.len() as u64 + snapshot.len();
-    if crate::store::free_space(&request.folder).is_some_and(|free| free < needed + 64 * MB) {
+fn write_clip(shared: &Shared, clip: &Clip) -> Saved {
+    let (waited, started) = (clip.pressed.elapsed(), Instant::now());
+    let folder = &clip.span.request.folder;
+    std::fs::create_dir_all(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+    let needed = clip.header.len() as u64 + clip.snapshot.len();
+    if crate::store::free_space(folder).is_some_and(|free| free < needed + 64 * MB) {
         return Err(format!("faltam {} MB livres no disco dos clipes", needed / MB + 64));
     }
     let store = shared.store.as_deref().map(|s| s as &dyn BlockStore);
-    let path = clip::write(&request.folder, &request.name, &header, &snapshot, store)
+    let path = clip::write(folder, &clip.stem, &clip.header, &clip.snapshot, store)
         .map_err(|e| e.to_string())?;
-    log!("saved {} ({} MB) in {:.1?}", path.display(), needed / MB, started.elapsed());
+    log!(
+        "saved {} ({} MB) in {:.1?}, {:.1?} after the key, for {} request(s)",
+        path.display(),
+        needed / MB,
+        started.elapsed(),
+        waited,
+        clip.done.len()
+    );
     Ok(path)
 }
 
@@ -782,6 +813,7 @@ mod tests {
             disk: Default::default(),
             audio: Default::default(),
             waiting: AtomicU32::new(0),
+            saves: Default::default(),
         })
     }
 

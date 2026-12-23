@@ -21,30 +21,35 @@ use windows::{
     core::HSTRING,
 };
 
+/// The file name, without its ending, of a clip that is saved now:
+/// `<name> 2026-01-31 23-59-59`.
+pub fn stem(name: &str) -> String {
+    // SAFETY: returns a plain structure.
+    let t = unsafe { GetLocalTime() };
+    format!(
+        "{name} {:04}-{:02}-{:02} {:02}-{:02}-{:02}",
+        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
+    )
+}
+
 /// Writes `header` and the blocks of `snapshot` to a new file in `folder`,
-/// called `<name> 2026-01-31 23-59-59.mp4`, and returns its path.
+/// called `<stem>.mp4`, and returns its path.
 ///
 /// The data goes from the buffer to the disk without the file cache. The clip
 /// gets its name only when it is complete.
 pub fn write(
     folder: &Path,
-    name: &str,
+    stem: &str,
     header: &[u8],
     snapshot: &Snapshot,
     store: Option<&dyn BlockStore>,
 ) -> io::Result<PathBuf> {
     static COUNT: AtomicU32 = AtomicU32::new(0);
-    // SAFETY: returns a plain structure.
-    let t = unsafe { GetLocalTime() };
-    let stem = format!(
-        "{name} {:04}-{:02}-{:02} {:02}-{:02}-{:02}",
-        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
-    );
     // Two clips of the same second must not share this file.
     let count = COUNT.fetch_add(1, Relaxed);
     let partial = folder.join(format!("{stem}.{}-{count}.partial", std::process::id()));
     write_all(&partial, header, snapshot, store)?;
-    let result = publish(&partial, folder, &stem);
+    let result = publish(&partial, folder, stem);
     if result.is_err() {
         let _ = fs::remove_file(&partial);
     }

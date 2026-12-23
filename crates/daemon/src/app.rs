@@ -42,7 +42,8 @@ use windows::{
 
 use crate::{
     autostart, foreground, log,
-    recorder::{ClipRequest, Recorder},
+    recorder::Recorder,
+    saves::{ClipRequest, Saved},
     server::Call,
     sound,
     tray::{self, Command, Tray},
@@ -208,8 +209,6 @@ pub fn create_window() -> Result<HWND> {
         Ok(window)
     }
 }
-
-type Saved = std::result::Result<PathBuf, String>;
 
 pub struct App {
     window: HWND,
