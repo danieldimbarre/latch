@@ -486,24 +486,39 @@ pub fn spaced(shortcut: &str) -> String {
     shortcut.replace('+', " + ")
 }
 
+/// What the keys of one frame say to a shortcut field that waits: a shortcut,
+/// `Some(None)` to keep the old one, or `None` to go on waiting.
+fn answer(events: &[egui::Event]) -> Option<Option<Hotkey>> {
+    events.iter().find_map(|event| {
+        let &egui::Event::Key { key, physical_key, pressed, modifiers: m, .. } = event else {
+            return None;
+        };
+        // Ctrl+C and its likes arrive as "copy", and the key only shows when it
+        // is let go. Any other release may be of the key that opened the field.
+        if !pressed && !(m.ctrl || m.shift || key == Key::PrintScreen) {
+            return None;
+        }
+        if key == Key::Escape {
+            return Some(None);
+        }
+        let prefix = [(m.ctrl, "Ctrl+"), (m.alt, "Alt+"), (m.shift, "Shift+")];
+        let prefix: String = prefix.iter().filter(|m| m.0).map(|m| m.1).collect();
+        // With Shift the digit row reports symbols, so its place names the key.
+        let digit = physical_key.filter(|k| k.name().bytes().all(|b| b.is_ascii_digit()));
+        // Ctrl and Alt are keys too. They name no shortcut, so the field waits on.
+        let mut keys = [Some(key), digit].into_iter().flatten();
+        keys.find_map(|key| Hotkey::parse(&format!("{prefix}{}", key.name()))).map(Some)
+    })
+}
+
 fn hotkey(app: &mut App, ui: &mut Ui, state: &State, index: usize, name: &str, hint: &str) {
     let waiting = app.capturing == Some(index);
     let shortcuts = &mut app.draft.hotkeys;
     let all = [&mut shortcuts.save, &mut shortcuts.save_short, &mut shortcuts.toggle];
-    if waiting {
-        for event in ui.input(|i| i.events.clone()) {
-            let egui::Event::Key { key, pressed: true, modifiers: m, .. } = event else { continue };
-            app.capturing = None;
-            if key == Key::Escape {
-                break;
-            }
-            let prefix = [(m.ctrl, "Ctrl+"), (m.alt, "Alt+"), (m.shift, "Shift+")];
-            let prefix: String = prefix.iter().filter(|m| m.0).map(|m| m.1).collect();
-            // A key without a name in Windows keeps the old shortcut.
-            if let Some(new) = Hotkey::parse(&format!("{prefix}{}", key.name())) {
-                *all[index] = new.to_string();
-            }
-            break;
+    if waiting && let Some(chosen) = ui.input(|i| answer(&i.events)) {
+        app.capturing = None;
+        if let Some(new) = chosen {
+            *all[index] = new.to_string();
         }
     }
     let twice = !all[index].is_empty() && all.iter().filter(|s| **s == all[index]).count() > 1;
@@ -564,6 +579,48 @@ mod tests {
         for words in ["", "muito", "0", "3 TB"] {
             assert_eq!(read_size(words), None, "{words}");
         }
+    }
+
+    #[test]
+    fn a_shortcut_is_read_from_the_keys() {
+        use eframe::egui::Modifiers;
+
+        const NONE: Modifiers = Modifiers::NONE;
+        const CTRL: Modifiers = Modifiers { ctrl: true, command: true, ..NONE };
+        const ALT: Modifiers = Modifiers { alt: true, ..NONE };
+        const SHIFT: Modifiers = Modifiers { shift: true, ..NONE };
+        let event = |key, physical_key, pressed, modifiers| egui::Event::Key {
+            key,
+            physical_key,
+            pressed,
+            repeat: false,
+            modifiers,
+        };
+        let down = |key, m| event(key, None, true, m);
+        let up = |key, m| event(key, None, false, m);
+        let said = |events: &[egui::Event]| answer(events).map(|a| a.map(|h| h.to_string()));
+        let takes = |events: &[egui::Event], text: &str| {
+            assert_eq!(said(events), Some(Some(text.into())), "{text}");
+        };
+        // Alt or Ctrl on its own is not the end of it, in one frame or in two.
+        assert_eq!(said(&[down(Key::AltLeft, ALT)]), None);
+        assert_eq!(said(&[down(Key::ControlLeft, CTRL)]), None);
+        assert_eq!(said(&[down(Key::ShiftLeft, SHIFT)]), None);
+        takes(&[down(Key::AltLeft, ALT), down(Key::X, ALT)], "Alt+X");
+        takes(&[down(Key::K, CTRL)], "Ctrl+K");
+        takes(&[down(Key::F9, NONE)], "F9");
+        // Copy, cut and paste only show the key when it is let go.
+        takes(&[egui::Event::Copy, up(Key::C, CTRL)], "Ctrl+C");
+        takes(&[egui::Event::Cut, up(Key::X, CTRL)], "Ctrl+X");
+        takes(&[up(Key::V, CTRL)], "Ctrl+V");
+        takes(&[up(Key::Insert, SHIFT)], "Shift+Insert");
+        // Shift turns a digit into a symbol.
+        let symbol = event(Key::Exclamationmark, Some(Key::Num1), true, SHIFT);
+        takes(&[symbol], "Shift+1");
+        // The key that opened the field, and keys without a name, change nothing.
+        assert_eq!(said(&[up(Key::Space, NONE)]), None);
+        assert_eq!(said(&[down(Key::Comma, ALT)]), None);
+        assert_eq!(said(&[down(Key::Escape, NONE)]), Some(None));
     }
 
     #[test]
