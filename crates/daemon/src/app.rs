@@ -482,6 +482,12 @@ impl App {
             let _ = sender.send(result);
             waker.wake();
         });
+        // The sound answers the key press. A long clip takes many seconds to
+        // write, and without an answer the key gets pressed again. It comes
+        // after the call above, which decides where the clip ends.
+        if self.config.save.sound {
+            sound::play(true);
+        }
     }
 
     fn saved(&mut self, result: Saved) {
@@ -490,8 +496,8 @@ impl App {
             // SAFETY: the window belongs to this thread.
             let _ = unsafe { ShutdownBlockReasonDestroy(self.window) };
         }
-        if self.config.save.sound {
-            sound::play(result.is_ok());
+        if self.config.save.sound && result.is_err() {
+            sound::play(false);
         }
         match result {
             Ok(path) => self.last_clip = Some(path),
