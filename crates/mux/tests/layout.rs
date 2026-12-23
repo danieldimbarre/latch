@@ -94,7 +94,7 @@ fn every_sample_is_where_the_tables_say() {
     assert_eq!(file.len() % PAGE, 0);
     let start = file.len();
     snapshot
-        .for_each_block(None, |block| {
+        .for_each_piece(None, |block| {
             file.extend_from_slice(block);
             Ok(())
         })

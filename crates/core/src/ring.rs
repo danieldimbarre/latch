@@ -22,6 +22,7 @@ use std::{
     sync::{
         Arc, Mutex, RwLock,
         atomic::{AtomicBool, Ordering::Relaxed},
+        mpsc,
     },
 };
 
@@ -29,31 +30,44 @@ use crate::media::{Packet, TICKS_PER_SECOND};
 
 pub const BLOCK_SIZE: usize = 1 << 20;
 
+/// Most blocks that a clip reads and writes at once. Two such pieces are in
+/// memory while a clip is saved.
+const PIECE: usize = 32;
+
 /// Alignment that satisfies unbuffered I/O on every common drive.
 pub const PAGE: usize = 4096;
 
-/// A page aligned block, usable for unbuffered I/O.
-pub struct PageBuf(NonNull<u8>);
+/// Page aligned memory of one or more blocks, usable for unbuffered I/O.
+pub struct PageBuf {
+    start: NonNull<u8>,
+    len: usize,
+}
 
 // SAFETY: `PageBuf` uniquely owns its allocation.
 unsafe impl Send for PageBuf {}
 unsafe impl Sync for PageBuf {}
 
 impl PageBuf {
-    const LAYOUT: Layout = match Layout::from_size_align(BLOCK_SIZE, PAGE) {
-        Ok(layout) => layout,
-        Err(_) => panic!("invalid block layout"),
-    };
-
     pub fn new() -> Self {
+        Self::blocks(1)
+    }
+
+    /// Room for `count` blocks, at least one.
+    fn blocks(count: usize) -> Self {
+        let len = count.max(1) * BLOCK_SIZE;
+        let layout = Self::layout(len);
         // SAFETY: the layout is not zero sized. The first `write` or `read`
         // fills the bytes before anybody looks at them.
-        let ptr = unsafe { alloc(Self::LAYOUT) };
-        let Some(ptr) = NonNull::new(ptr) else { handle_alloc_error(Self::LAYOUT) };
+        let start = unsafe { alloc(layout) };
+        let Some(start) = NonNull::new(start) else { handle_alloc_error(layout) };
         // Zeroing a recycled block costs far less than one encoded frame and
         // keeps every byte initialised.
-        unsafe { ptr.as_ptr().write_bytes(0, BLOCK_SIZE) };
-        Self(ptr)
+        unsafe { start.as_ptr().write_bytes(0, len) };
+        Self { start, len }
+    }
+
+    fn layout(len: usize) -> Layout {
+        Layout::from_size_align(len, PAGE).expect("a few blocks fit into memory")
     }
 }
 
@@ -65,23 +79,23 @@ impl Default for PageBuf {
 
 impl Drop for PageBuf {
     fn drop(&mut self) {
-        // SAFETY: allocated in `new` with the same layout.
-        unsafe { dealloc(self.0.as_ptr(), Self::LAYOUT) }
+        // SAFETY: allocated in `blocks` with the same layout.
+        unsafe { dealloc(self.start.as_ptr(), Self::layout(self.len)) }
     }
 }
 
 impl Deref for PageBuf {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
-        // SAFETY: owned and initialised for `BLOCK_SIZE` bytes.
-        unsafe { std::slice::from_raw_parts(self.0.as_ptr(), BLOCK_SIZE) }
+        // SAFETY: owned and initialised for `len` bytes.
+        unsafe { std::slice::from_raw_parts(self.start.as_ptr(), self.len) }
     }
 }
 
 impl DerefMut for PageBuf {
     fn deref_mut(&mut self) -> &mut [u8] {
         // SAFETY: as above, and borrowed mutably.
-        unsafe { std::slice::from_raw_parts_mut(self.0.as_ptr(), BLOCK_SIZE) }
+        unsafe { std::slice::from_raw_parts_mut(self.start.as_ptr(), self.len) }
     }
 }
 
@@ -89,7 +103,8 @@ impl DerefMut for PageBuf {
 pub trait BlockStore: Send + Sync {
     /// Writes one whole block. `data` is page aligned and [`BLOCK_SIZE`] long.
     fn write(&self, slot: u32, data: &[u8]) -> io::Result<()>;
-    /// Reads one whole block into a page aligned buffer.
+    /// Fills `data` from the slots that start at `slot`. It is page aligned and
+    /// one or more whole blocks long.
     fn read(&self, slot: u32, data: &mut [u8]) -> io::Result<()>;
     /// Whether writes should stop giving way to other programs.
     fn hurry(&self, _now: bool) {}
@@ -139,23 +154,6 @@ pub struct Block {
 }
 
 impl Block {
-    /// Calls `f` with the bytes of the block, reading them back if needed.
-    pub fn with<R>(
-        &self,
-        store: Option<&dyn BlockStore>,
-        scratch: &mut PageBuf,
-        f: impl FnOnce(&[u8]) -> R,
-    ) -> io::Result<R> {
-        match &*self.place.read().unwrap() {
-            Place::Ram(buf) => Ok(f(buf)),
-            Place::Disk(disk) => {
-                let store = store.ok_or_else(|| io::Error::other("block store is gone"))?;
-                store.read(disk.slot, scratch)?;
-                Ok(f(scratch))
-            }
-        }
-    }
-
     fn in_ram(&self) -> bool {
         self.in_ram.load(Relaxed)
     }
@@ -532,18 +530,86 @@ impl Snapshot {
         self.samples.is_empty()
     }
 
-    /// Visits the log from [`Snapshot::base`] in whole, page aligned blocks.
-    /// The last one may contain stale bytes after [`Snapshot::end`].
-    pub fn for_each_block(
+    /// Visits the log from [`Snapshot::base`] in page aligned pieces of one or
+    /// more whole blocks. The last one may contain stale bytes after
+    /// [`Snapshot::end`].
+    ///
+    /// The next piece is read while `f` works on the one before. A drive is
+    /// faster with few large requests, and often the clip goes to the drive that
+    /// holds the buffer.
+    pub fn for_each_piece(
         &self,
         store: Option<&dyn BlockStore>,
         mut f: impl FnMut(&[u8]) -> io::Result<()>,
     ) -> io::Result<()> {
-        let mut scratch = PageBuf::new();
-        for block in &self.blocks {
-            block.with(store, &mut scratch, &mut f)??;
+        let total = self.blocks.len() + usize::from(self.tail.is_some());
+        let (give, spare) = mpsc::channel();
+        let (full, ready) = mpsc::channel();
+        for _ in 0..total.div_ceil(PIECE).min(2) {
+            let _ = give.send(PageBuf::blocks(total.min(PIECE)));
         }
-        self.tail.as_ref().map_or(Ok(()), |tail| f(tail))
+        std::thread::scope(move |scope| {
+            scope.spawn(move || {
+                let mut next = 0;
+                while next < total {
+                    // The other side is gone if `f` failed.
+                    let Ok(mut piece) = spare.recv() else { return };
+                    let read = self.fill(next, store, &mut piece);
+                    next += read.as_ref().map_or(total, |blocks| *blocks);
+                    let _ = full.send(read.map(|blocks| (piece, blocks)));
+                }
+            });
+            // Leaving early drops `give`, which is what ends the thread above.
+            let give = give;
+            for piece in ready {
+                let (piece, blocks) = piece?;
+                f(&piece[..blocks * BLOCK_SIZE])?;
+                let _ = give.send(piece);
+            }
+            Ok(())
+        })
+    }
+
+    /// Copies blocks into `piece`, starting with number `first`, until it is
+    /// full or nothing is left. Returns how many.
+    fn fill(
+        &self,
+        first: usize,
+        store: Option<&dyn BlockStore>,
+        piece: &mut [u8],
+    ) -> io::Result<usize> {
+        let room = piece.len() / BLOCK_SIZE;
+        let bytes = |at: usize, count: usize| at * BLOCK_SIZE..(at + count) * BLOCK_SIZE;
+        // Where neighbours on the disk go, as place in `piece`, slot and count.
+        let mut runs: Vec<(usize, u32, usize)> = Vec::new();
+        let mut filled = 0;
+        for block in self.blocks.iter().skip(first).take(room) {
+            match &*block.place.read().unwrap() {
+                Place::Ram(buf) => piece[bytes(filled, 1)].copy_from_slice(buf),
+                // The slot belongs to the block as long as this snapshot does,
+                // so reading it does not need the lock.
+                Place::Disk(disk) => match runs.last_mut() {
+                    Some((at, slot, count))
+                        if *at + *count == filled && *slot + *count as u32 == disk.slot =>
+                    {
+                        *count += 1;
+                    }
+                    _ => runs.push((filled, disk.slot, 1)),
+                },
+            }
+            filled += 1;
+        }
+        for (at, slot, count) in runs {
+            let store = store.ok_or_else(|| io::Error::other("block store is gone"))?;
+            store.read(slot, &mut piece[bytes(at, count)])?;
+        }
+        if let Some(tail) = &self.tail
+            && filled < room
+        {
+            piece[bytes(filled, 1)].copy_from_slice(tail);
+            filled += 1;
+        }
+        Ok(filled)
     }
 }
 
@@ -556,6 +622,7 @@ mod tests {
     struct MemoryStore {
         slots: Mutex<Vec<Option<Vec<u8>>>>,
         written: AtomicU64,
+        reads: AtomicU64,
     }
 
     impl BlockStore for MemoryStore {
@@ -571,7 +638,14 @@ mod tests {
         }
 
         fn read(&self, slot: u32, data: &mut [u8]) -> io::Result<()> {
-            data.copy_from_slice(self.slots.lock().unwrap()[slot as usize].as_ref().unwrap());
+            assert_eq!(data.as_ptr() as usize % PAGE, 0);
+            let slots = self.slots.lock().unwrap();
+            for (block, slot) in
+                data.as_chunks_mut::<BLOCK_SIZE>().0.iter_mut().zip(slot as usize..)
+            {
+                block.copy_from_slice(slots[slot].as_ref().unwrap());
+            }
+            self.reads.fetch_add(1, Ordering::Relaxed);
             Ok(())
         }
     }
@@ -602,7 +676,7 @@ mod tests {
     fn contents(snapshot: &Snapshot, store: Option<&dyn BlockStore>) -> Vec<u8> {
         let mut all = Vec::new();
         snapshot
-            .for_each_block(store, |b| {
+            .for_each_piece(store, |b| {
                 all.extend_from_slice(b);
                 Ok(())
             })
@@ -681,10 +755,10 @@ mod tests {
         check(&ring.snapshot(ring.last_video_dts(), 30).unwrap(), Some(&store), 34_952);
     }
 
-    /// Reading a block for a clip may take as long as the disk of the clip. The
-    /// capture asks the ring for its size meanwhile and must not wait.
+    /// Writing a clip may take long. Meanwhile the capture asks the ring for its
+    /// size and the buffer moves blocks to the disk, and neither must wait.
     #[test]
-    fn a_slow_clip_does_not_block_the_ring() {
+    fn a_slow_clip_blocks_neither_the_ring_nor_the_buffer() {
         let store = MemoryStore::default();
         let mut ring = Ring::new(limits(30), 0, true);
         let data = vec![7; BLOCK_SIZE];
@@ -694,21 +768,58 @@ mod tests {
         }
         let job = ring.take_jobs().remove(0);
         let snapshot = ring.snapshot(ring.last_video_dts(), 30).unwrap();
-        std::thread::scope(|scope| {
-            let mut first = true;
-            snapshot
-                .for_each_block(Some(&store), |_| {
-                    if std::mem::take(&mut first) {
-                        scope.spawn(|| job.run(&store).unwrap());
-                        // Now the writer waits for this reader.
-                        std::thread::sleep(std::time::Duration::from_millis(50));
-                        assert_eq!(ring.usage().disk_bytes, 0);
-                    }
-                    Ok(())
-                })
-                .unwrap();
+        snapshot
+            .for_each_piece(Some(&store), |piece| {
+                assert!(piece[..5 * BLOCK_SIZE].iter().all(|b| *b == 7));
+                assert_eq!(ring.usage().disk_bytes, 0);
+                job.run(&store).unwrap();
+                assert_eq!(ring.usage().disk_bytes, BLOCK_SIZE as u64);
+                Ok(())
+            })
+            .unwrap();
+        // The block that moved is still part of the clip.
+        assert!(contents(&snapshot, Some(&store))[..5 * BLOCK_SIZE].iter().all(|b| *b == 7));
+    }
+
+    #[test]
+    fn a_clip_is_read_in_large_pieces() {
+        let store = MemoryStore::default();
+        // A third of the log fits into memory, and the rest is on the disk in
+        // whatever slots were free.
+        let mut ring = Ring::new(limits(60), 40 << 20, true);
+        feed(&mut ring, Some(&store), 0..9000, 34_952);
+        let snapshot = ring.snapshot(ring.last_video_dts(), 60).unwrap();
+        let disk = snapshot.blocks.iter().filter(|b| !b.in_ram()).count();
+        assert!(disk > 2 * PIECE && disk < snapshot.blocks.len());
+        check(&snapshot, Some(&store), 34_952);
+        // All on the disk, one behind the other.
+        let store = MemoryStore::default();
+        let mut ring = Ring::new(limits(60), 0, true);
+        feed(&mut ring, Some(&store), 0..3600, 34_952);
+        let snapshot = ring.snapshot(ring.last_video_dts(), 60).unwrap();
+        check(&snapshot, Some(&store), 34_952);
+        let pieces = snapshot.blocks.len().div_ceil(PIECE) as u64;
+        assert!(pieces > 2);
+        assert_eq!(store.reads.load(Ordering::Relaxed), pieces);
+    }
+
+    #[test]
+    fn a_failed_write_ends_the_reading() {
+        let store = MemoryStore::default();
+        let mut ring = Ring::new(limits(120), 0, true);
+        feed(&mut ring, Some(&store), 0..7200, 34_952);
+        let snapshot = ring.snapshot(ring.last_video_dts(), 120).unwrap();
+        assert!(snapshot.blocks.len() > 6 * PIECE);
+        let mut calls = 0;
+        let result = snapshot.for_each_piece(Some(&store), |_| {
+            calls += 1;
+            if calls == 2 { Err(io::Error::other("full")) } else { Ok(()) }
         });
-        assert_eq!(ring.usage().disk_bytes, BLOCK_SIZE as u64);
+        assert_eq!(result.unwrap_err().to_string(), "full");
+        assert_eq!(calls, 2);
+        assert!(store.reads.load(Ordering::Relaxed) <= 4);
+        // Without a store the blocks on the disk are lost.
+        assert!(snapshot.for_each_piece(None, |_| Ok(())).is_err());
     }
 
     #[test]

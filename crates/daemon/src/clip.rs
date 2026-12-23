@@ -118,7 +118,7 @@ fn write_all(
         page[..part.len()].copy_from_slice(part);
         file.write_all(&page[..part.len()])?;
     }
-    snapshot.for_each_block(store, |block| file.write_all(block))?;
+    snapshot.for_each_piece(store, |piece| file.write_all(piece))?;
     // The last block is written whole. Cut off what does not belong to the clip.
     let end = FILE_END_OF_FILE_INFO { EndOfFile: total };
     // SAFETY: as above.

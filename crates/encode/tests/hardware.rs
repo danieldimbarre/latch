@@ -122,7 +122,7 @@ fn run(backend: Backend, codec: VideoCodec, ten_bit: bool, quantiser: u16, at: &
     let movie = Movie { video: format, audio: &[], frame_ticks: FRAME, created: 0, title: "Test" };
     let mut file = header(&movie, &snapshot).unwrap();
     snapshot
-        .for_each_block(None, |block| {
+        .for_each_piece(None, |block| {
             file.extend_from_slice(block);
             Ok(())
         })
