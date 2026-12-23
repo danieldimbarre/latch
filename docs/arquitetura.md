@@ -9,7 +9,7 @@ O Latch são três programas:
 ## O caminho de um quadro
 
 1. **Captura.** A thread de vídeo espera o próximo instante de quadro e pega a imagem da Desktop Duplication. Com a tela parada ela dorme até algo mudar.
-2. **Conversão.** O processador de vídeo da placa transforma BGRA em NV12 (ou P010), ajusta o tamanho e mistura o cursor, tudo em uma operação. O quadro do Windows é devolvido logo em seguida. Segurá-lo até o quadro seguinte reduziu a captura pela metade com a GPU cheia.
+2. **Conversão.** O processador de vídeo da placa transforma BGRA em NV12 (ou P010), ajusta o tamanho (com barras pretas ou esticando, quando o formato da tela é outro) e mistura o cursor, tudo em uma operação. O quadro do Windows é devolvido logo em seguida. Segurá-lo até o quadro seguinte reduziu a captura pela metade com a GPU cheia.
 3. **Codificação.** A textura vai para o codificador sem passar pela memória principal. Dois quadros ficam em voo.
 4. **Buffer.** Os bytes codificados entram em um bloco de 1 MiB, junto com o áudio.
 5. **Clipe.** Ao salvar, o Latch escreve um cabeçalho MP4 e copia os blocos atrás dele.
