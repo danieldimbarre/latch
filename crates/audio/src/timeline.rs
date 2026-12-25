@@ -2,12 +2,16 @@
 
 use std::collections::VecDeque;
 
+use crate::SAMPLE_RATE;
+
 pub type Frame = [f32; 2];
 
 /// Deviations above this are gaps or overlaps, not clock drift: 20 ms.
 const JUMP: i64 = 960;
 /// Drift is corrected once it exceeds 1 ms.
 const TOLERANCE: f32 = 48.0;
+/// Nobody is silent for this long: the computer slept. 30 s.
+pub const SLEPT: i64 = 30 * SAMPLE_RATE as i64;
 
 /// A queue whose elements have absolute sample positions. Gaps become silence,
 /// overlaps are dropped and slow drift between the clock of a sound device and
@@ -28,9 +32,14 @@ impl Timeline {
         self.start + self.frames.len() as i64
     }
 
-    /// Adds a packet whose first frame belongs to position `at`.
+    /// Adds a packet whose first frame belongs to position `at`. If the computer
+    /// slept before it, a new timeline has to take over, because the silence of a
+    /// night takes gigabytes.
     pub fn write(&mut self, at: i64, packet: &[Frame]) {
         let error = at - self.end();
+        if error > SLEPT {
+            return;
+        }
         if error.abs() > JUMP || self.frames.is_empty() {
             self.drift = 0.0;
             if error >= 0 {
@@ -110,6 +119,14 @@ mod tests {
             }
             assert!(worst < 144, "off by {worst} samples at {rate} Hz");
         }
+    }
+
+    #[test]
+    fn a_night_is_not_filled_with_silence() {
+        let mut t = Timeline::new(0);
+        t.write(0, &[[1.0; 2]; 480]);
+        t.write(8 * 3600 * 48_000, &[[2.0; 2]; 480]);
+        assert_eq!(t.frames.len(), 480);
     }
 
     #[test]

@@ -30,7 +30,7 @@ use crate::{
     apps::{Process, Watch},
     counter,
     microphone::Microphone,
-    timeline::{Frame, Timeline},
+    timeline::{Frame, SLEPT, Timeline},
     wasapi::{self, Stream},
 };
 
@@ -235,6 +235,7 @@ impl Worker {
         let armed = SetWaitableTimer(timer, &first, PERIOD_MS, None, None, false).is_ok();
         let mut scanned: Option<Instant> = None;
         while !stop.load(Relaxed) {
+            self.wake();
             self.read();
             self.encode(live);
             // Looking for a program takes several milliseconds. Here they come out
@@ -254,6 +255,18 @@ impl Worker {
         }
         if let Ok(class) = class {
             let _ = AvRevertMmThreadCharacteristics(class);
+        }
+    }
+
+    /// Starts again in the present if the computer slept. Usually the recording has
+    /// stopped before.
+    fn wake(&mut self) {
+        let now = self.epoch.sample(counter());
+        if now - self.next * BLOCK as i64 > SLEPT {
+            self.next = now.div_euclid(BLOCK as i64);
+            for track in &mut self.tracks {
+                track.timeline = Timeline::new(self.next * BLOCK as i64);
+            }
         }
     }
 
@@ -449,6 +462,31 @@ mod tests {
             im += *s as f64 * phase.sin();
         }
         20.0 * (2.0 * re.hypot(im) / samples.len() as f64 / 32_768.0).max(1e-9).log10()
+    }
+
+    /// The recording runs on if the computer falls asleep while the menu of the
+    /// tray icon is open.
+    #[test]
+    fn a_night_leaves_no_sound_behind() {
+        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).unwrap() };
+        let track =
+            config::Track { name: "mix".into(), source: Source::Mix, enabled: true, gain: 1.0 };
+        let times = Arc::new(Mutex::new(Vec::new()));
+        let store = times.clone();
+        let sink: Sink = Box::new(move |_, at, _| store.lock().unwrap().push(at));
+        let epoch = Epoch(counter());
+        let mut worker = Worker::new(&[track], 160, epoch, std::env::temp_dir(), sink).unwrap();
+        let live = [Live { peak: AtomicU32::new(0), gain: AtomicU32::new(1f32.to_bits()) }];
+        // Eight hours, in units of 100 ns.
+        worker.epoch.0 -= 8 * 3600 * 10_000_000;
+        worker.wake();
+        std::thread::sleep(Duration::from_millis(200));
+        worker.wake();
+        worker.encode(&live);
+        let times = times.lock().unwrap();
+        assert!((1..20).contains(&times.len()), "{} packets", times.len());
+        let hours = times[0] / latch_core::media::TICKS_PER_SECOND / 3600;
+        assert!((7..=8).contains(&hours), "the first one after {hours} h");
     }
 
     #[test]
