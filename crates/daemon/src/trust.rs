@@ -10,7 +10,10 @@ use std::{
     fs::{self, File},
     io::Write,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering::Relaxed},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
 };
 
 use latch_capture::Target;
@@ -29,7 +32,11 @@ struct Record {
     strikes: u32,
 }
 
+/// The trust that a crash counts against right now.
+static OPEN: Mutex<Option<Trust>> = Mutex::new(None);
+
 /// The encoder for Intel GPUs without oneVPL is in use.
+#[derive(Clone)]
 pub struct Trust {
     file: PathBuf,
     driver: String,
@@ -38,6 +45,15 @@ pub struct Trust {
     /// Whether this recording counts as a strike. It does until some time has
     /// passed without trouble, so a crash is counted without anybody noticing it.
     open: bool,
+}
+
+/// The session of the user ends, and Windows ends the process with it. That is no
+/// crash.
+pub fn forgive() {
+    let open = OPEN.lock().unwrap().take();
+    if let Some(mut trust) = open {
+        trust.keep();
+    }
 }
 
 /// The record of `driver` and `video`, which is one line of the file.
@@ -102,6 +118,7 @@ impl Trust {
                 Ok(error) => log!("{} works without oneVPL: {error}", trust.driver),
                 Err(e) => {
                     log!("{} needs oneVPL: {e}", trust.driver);
+                    trust.strike(true);
                     return None;
                 }
             }
@@ -130,7 +147,7 @@ impl Trust {
     /// Something went wrong. If the encoder itself had `doubts`, it has to show
     /// the film again.
     pub fn strike(mut self, doubts: bool) {
-        self.record.strikes += u32::from(!self.open);
+        self.record.strikes += u32::from(!std::mem::take(&mut self.open));
         self.record.passed &= !doubts;
         self.write();
         if self.record.strikes >= STRIKES {
@@ -139,6 +156,8 @@ impl Trust {
     }
 
     fn write(&self) {
+        let mut open = OPEN.lock().unwrap();
+        *open = self.open.then(|| self.clone());
         let text = fs::read_to_string(&self.file).unwrap_or_default();
         let text = replace(&text, &self.driver, &self.video, self.record);
         // A driver can also take Windows down with it. Only what has reached the
@@ -206,13 +225,20 @@ pub mod tests {
         first.keep();
         first.keep();
         assert_eq!(known(), Record { passed: true, strikes: 0 });
-        // Trouble counts once, whether it was expected or not.
-        first.strike(false);
+        // Neither does one that ends with the session of the user.
+        first.open();
+        forgive();
+        assert_eq!(known(), Record { passed: true, strikes: 0 });
+        first.keep();
+        assert_eq!(known(), Record { passed: true, strikes: 0 });
+        // Trouble counts once, whether it was expected or not, and nobody takes it
+        // back.
+        first.clone().strike(false);
         assert_eq!(known(), Record { passed: true, strikes: 1 });
-        let mut second = trust(Record { passed: true, strikes: 1 });
-        second.open();
-        second.strike(true);
-        assert_eq!(known(), Record { passed: false, strikes: 2 });
+        first.open();
+        first.strike(true);
+        forgive();
+        assert_eq!(known(), Record { passed: false, strikes: 1 });
         fs::remove_dir_all(&folder).unwrap();
     }
 }

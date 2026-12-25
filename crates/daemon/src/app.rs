@@ -52,6 +52,7 @@ use crate::{
     server::Call,
     sound,
     tray::{self, Command, Tray},
+    trust,
 };
 
 /// The icon was chosen with the keyboard. Missing from the bindings.
@@ -143,6 +144,8 @@ unsafe extern "system" fn procedure(
         WM_CLOSE => emit(Event::Quit),
         // Windows shows the reason and waits, or the user shuts down anyway.
         WM_QUERYENDSESSION => return LRESULT((SAVING.get() == 0) as isize),
+        // The process may be gone as soon as this returns.
+        WM_ENDSESSION if wparam.0 != 0 => trust::forgive(),
         m if m == TASKBAR_CREATED.with(|m| *m) => emit(Event::TaskbarCreated),
         _ => return DefWindowProcW(window, message, wparam, lparam),
     }
