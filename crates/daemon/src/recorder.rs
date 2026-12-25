@@ -650,6 +650,7 @@ impl<'a> VideoThread<'a> {
             height: size.1,
             fps: self.config.capture.fps,
             ten_bit: video.ten_bit,
+            full_colour: false,
             quantiser: video.quality.quantiser(video.codec),
         };
         let mut encoder = match video.encoder {
@@ -887,6 +888,7 @@ mod tests {
             width: 1920,
             height: 1080,
             ten_bit: false,
+            full_colour: false,
             headers: headers.to_vec(),
         };
         let push = |second: i64| {

@@ -206,7 +206,7 @@ fn list_devices(state: &mut ipc::State) {
             .into_iter()
             .filter(|codec| {
                 let vendor = target.monitor.vendor;
-                latch_encode::supports(vendor, &target.device, (*codec).into())
+                latch_encode::supports(vendor, &target.device, (*codec).into(), false)
             })
             .collect()
     });

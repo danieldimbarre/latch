@@ -78,6 +78,7 @@ fn every_sample_is_where_the_tables_say() {
         width: 1920,
         height: 1080,
         ten_bit: false,
+        full_colour: false,
         headers: vec![0x0a, 6, 0, 0, 0, 0x4a, 0, 0],
     };
     let audio = [AudioFormat {
@@ -132,6 +133,7 @@ fn reordered_frames_are_all_shown() {
         width: 1920,
         height: 1080,
         ten_bit: false,
+        full_colour: false,
         headers: vec![0x0a, 6, 0, 0, 0, 0x4a, 0, 0],
     };
     let mut ring = Ring::new(Limits { seconds: 10, max_bytes: u64::MAX }, 0, false);

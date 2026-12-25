@@ -16,6 +16,7 @@ const REORDER: i64 = 2;
 pub struct Packager {
     codec: VideoCodec,
     ten_bit: bool,
+    full_colour: bool,
     size: (u32, u32),
     /// Nominal duration of a frame in session ticks.
     frame_ticks: i64,
@@ -38,6 +39,7 @@ impl Packager {
         Self {
             codec: settings.codec,
             ten_bit: settings.ten_bit,
+            full_colour: settings.full_colour,
             size: (settings.width, settings.height),
             frame_ticks: TICKS_PER_SECOND / settings.fps as i64,
             decode_times: VecDeque::new(),
@@ -100,6 +102,7 @@ impl Packager {
                 width: self.size.0,
                 height: self.size.1,
                 ten_bit: self.ten_bit,
+                full_colour: self.full_colour,
                 headers,
             });
         }
@@ -131,6 +134,7 @@ mod tests {
             height: 360,
             fps: 60,
             ten_bit: false,
+            full_colour: false,
             quantiser: 30,
         };
         let mut packager = Packager::new(&settings);

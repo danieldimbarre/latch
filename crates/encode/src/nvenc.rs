@@ -124,7 +124,11 @@ impl NvencEncoder {
             asynchronous: false,
             lost: false,
             size: (settings.width, settings.height),
-            format: if settings.ten_bit { FORMAT_P010 } else { FORMAT_NV12 },
+            format: match (settings.ten_bit, settings.full_colour) {
+                (true, _) => FORMAT_P010,
+                (_, true) => FORMAT_AYUV,
+                _ => FORMAT_NV12,
+            },
             frame_ticks: TICKS_PER_SECOND / settings.fps as i64,
             packager: Packager::new(settings),
             summary: String::new(),
@@ -187,6 +191,7 @@ impl NvencEncoder {
     unsafe fn configure(&mut self, settings: &Settings) -> Result<i32, Error> {
         let (codec, profile) = match (settings.codec, settings.ten_bit) {
             (VideoCodec::Av1, _) => (CODEC_AV1, PROFILE_AV1_MAIN),
+            (VideoCodec::Hevc, _) if settings.full_colour => (CODEC_HEVC, PROFILE_HEVC_FREXT),
             (VideoCodec::Hevc, false) => (CODEC_HEVC, PROFILE_HEVC_MAIN),
             (VideoCodec::Hevc, true) => (CODEC_HEVC, PROFILE_HEVC_MAIN10),
             (VideoCodec::H264, _) => (CODEC_H264, PROFILE_H264_HIGH),
@@ -203,6 +208,11 @@ impl NvencEncoder {
         }
         if ten_bit && self.capability(codec, CAPS_TEN_BIT) == 0 {
             return unsupported("ten bit");
+        }
+        // Direct3D has no YUV format for ten bits in full colour that NVENC takes,
+        // and RGB would cost shader time.
+        if settings.full_colour && (ten_bit || self.capability(codec, CAPS_YUV444) == 0) {
+            return unsupported("full colour");
         }
         let b_frames = self.capability(codec, CAPS_MAX_B_FRAMES).clamp(0, B_FRAMES);
         // The answer is a set of bits, one for each way to refer to B-frames.
@@ -265,7 +275,8 @@ impl NvencEncoder {
             }
             VideoCodec::Hevc => {
                 let hevc = &mut config.codec.hevc;
-                hevc.flags = hevc.flags & !HEVC_FORMAT_MASK | HEVC_REPEAT_HEADERS | HEVC_CHROMA_420;
+                let chroma = if settings.full_colour { HEVC_CHROMA_444 } else { HEVC_CHROMA_420 };
+                hevc.flags = hevc.flags & !HEVC_FORMAT_MASK | HEVC_REPEAT_HEADERS | chroma;
                 if ten_bit {
                     hevc.flags |= HEVC_TEN_BIT;
                 }
@@ -301,9 +312,10 @@ impl NvencEncoder {
         let status = call!(self.api, initializeEncoder(self.session, &mut params));
         self.check("InitializeEncoder", status)?;
         self.summary = format!(
-            "NVIDIA NVENC, {:?}{} {}x{} at {} fps, quantiser {quantiser}, {b_frames} B-frames{}",
+            "NVIDIA NVENC, {:?}{}{} {}x{} at {} fps, quantiser {quantiser}, {b_frames} B-frames{}",
             settings.codec,
             if ten_bit { " 10 bit" } else { "" },
+            if settings.full_colour { " 4:4:4" } else { "" },
             settings.width,
             settings.height,
             settings.fps,
@@ -659,7 +671,7 @@ mod tests {
                 CAPS_MAX_B_FRAMES => d.max_b_frames,
                 CAPS_WIDTH_MAX | CAPS_HEIGHT_MAX => 4096,
                 CAPS_ASYNC => d.asynchronous as i32,
-                CAPS_TEN_BIT => 1,
+                CAPS_TEN_BIT | CAPS_YUV444 => 1,
                 CAPS_B_REF => d.b_reference,
                 other => panic!("unexpected query {other}"),
             };
@@ -856,7 +868,9 @@ mod tests {
     }
 
     fn settings(codec: VideoCodec) -> Settings {
-        Settings { codec, width: 640, height: 360, fps: 60, ten_bit: false, quantiser: 80 }
+        let (width, height) = (640, 360);
+        let (ten_bit, full_colour) = (false, false);
+        Settings { codec, width, height, fps: 60, ten_bit, full_colour, quantiser: 80 }
     }
 
     /// Encodes 300 frames, every third one a repeat, and returns the packets.
@@ -1001,7 +1015,13 @@ mod tests {
         assert_eq!(config.rcParams.constQP.qpInterB, 51);
         assert_eq!(unsafe { config.codec.hevc }.flags, 1 << 7 | 1 << 9 | 2 << 11);
         assert_eq!(config.profileGUID, PROFILE_HEVC_MAIN10);
-        // This codec has no ten bit profile that players accept.
+        let full = |ten_bit| Settings { ten_bit, full_colour: true, ..settings(VideoCodec::Hevc) };
+        drop(unsafe { NvencEncoder::with(api(), &device(), &full(false)) }.unwrap());
+        let config = driver(|d| d.config).unwrap();
+        assert_eq!(unsafe { config.codec.hevc }.flags, 1 << 7 | 3 << 9);
+        assert_eq!(config.profileGUID, PROFILE_HEVC_FREXT);
+        assert!(unsafe { NvencEncoder::with(api(), &device(), &full(true)) }.is_err());
+        // H.264 is always eight bit, see `Backend::open`.
         let config = set(VideoCodec::H264, CODEC_H264, false, 25);
         assert_eq!(unsafe { config.codec.h264 }.flags, 1 << 12);
     }

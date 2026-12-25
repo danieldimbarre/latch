@@ -17,12 +17,15 @@ mod vpl_sys;
 use std::fmt;
 
 use latch_core::media::{VideoCodec, VideoFormat};
-use windows::Win32::Graphics::{
-    Direct3D11::{
-        D3D11_BIND_RENDER_TARGET, D3D11_BIND_VIDEO_ENCODER, D3D11_TEXTURE2D_DESC,
-        D3D11_USAGE_DEFAULT, ID3D11Device, ID3D11Texture2D,
+use windows::{
+    Win32::Graphics::{
+        Direct3D11::*,
+        Dxgi::Common::{
+            DXGI_FORMAT, DXGI_FORMAT_AYUV, DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_FORMAT_Y410,
+            DXGI_RATIONAL, DXGI_SAMPLE_DESC,
+        },
     },
-    Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_SAMPLE_DESC},
+    core::Interface,
 };
 
 pub const VENDOR_INTEL: u32 = 0x8086;
@@ -35,8 +38,22 @@ pub struct Settings {
     pub height: u32,
     pub fps: u32,
     pub ten_bit: bool,
+    /// The colour of every pixel instead of every fourth.
+    pub full_colour: bool,
     /// Constant quantiser in the scale of the codec.
     pub quantiser: u16,
+}
+
+impl Settings {
+    /// What the input textures look like.
+    pub fn input_format(&self) -> DXGI_FORMAT {
+        match (self.ten_bit, self.full_colour) {
+            (false, false) => DXGI_FORMAT_NV12,
+            (true, false) => DXGI_FORMAT_P010,
+            (false, true) => DXGI_FORMAT_AYUV,
+            (true, true) => DXGI_FORMAT_Y410,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -92,6 +109,15 @@ pub trait Encoder {
     /// Input textures in NV12, or P010 for ten bit.
     fn surfaces(&self) -> &[ID3D11Texture2D];
 
+    /// The format of the input. It has fewer bits or less colour than the
+    /// settings ask for if the GPU cannot do more.
+    fn input_format(&self) -> DXGI_FORMAT {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: a plain query.
+        unsafe { self.surfaces()[0].GetDesc(&mut desc) };
+        desc.Format
+    }
+
     /// A surface that the encoder does not read any more. The one submitted
     /// last is never returned, so it can be submitted again as a repeat.
     fn free_surface(&self) -> Option<usize>;
@@ -130,13 +156,64 @@ impl Backend {
     ) -> Result<Box<dyn Encoder>, Error> {
         // No GPU makes ten bit H.264 that players accept.
         let ten_bit = settings.ten_bit && settings.codec != VideoCodec::H264;
-        let settings = &Settings { ten_bit, ..*settings };
-        Ok(match self {
-            Self::Vpl => Box::new(vpl::VplEncoder::new(device, settings)?),
-            Self::Nvenc => Box::new(nvenc::NvencEncoder::new(device, settings)?),
-            Self::MediaFoundation => Box::new(mf::MfEncoder::new(device, settings)?),
+        // Only HEVC has an encoder for full colour from both Intel and NVIDIA.
+        // Media Foundation is a fallback, so it always takes the common format.
+        let full_colour = settings.full_colour
+            && settings.codec == VideoCodec::Hevc
+            && self != Self::MediaFoundation;
+        most((ten_bit, full_colour), |(ten_bit, full_colour)| -> Result<Box<dyn Encoder>, Error> {
+            let settings = &Settings { ten_bit, full_colour, ..*settings };
+            if (ten_bit || full_colour) && !converts(device, settings.input_format()) {
+                let detail = "the GPU cannot turn the screen into this format".into();
+                return Err(Error::Rejected { call: "Backend::open", status: 0, detail });
+            }
+            Ok(match self {
+                Self::Vpl => Box::new(vpl::VplEncoder::new(device, settings)?),
+                Self::Nvenc => Box::new(nvenc::NvencEncoder::new(device, settings)?),
+                Self::MediaFoundation => Box::new(mf::MfEncoder::new(device, settings)?),
+            })
         })
     }
+}
+
+/// Opens an encoder with ten bits and full colour, or with as much of what is
+/// wanted as works. Full colour makes the greater difference, so the ten bits go
+/// first.
+fn most<T>(
+    wanted: (bool, bool),
+    open: impl Fn((bool, bool)) -> Result<T, Error>,
+) -> Result<T, Error> {
+    let mut result = open(wanted);
+    for less in [(false, true), (true, false), (false, false)] {
+        // Asking for less cannot help a GPU that is gone.
+        if matches!(result, Ok(_) | Err(Error::DeviceLost)) {
+            break;
+        }
+        if less != wanted && less.0 <= wanted.0 && less.1 <= wanted.1 {
+            result = open(less);
+        }
+    }
+    result
+}
+
+/// Whether the video engine can turn the picture of the screen into `format`.
+fn converts(device: &ID3D11Device, format: DXGI_FORMAT) -> bool {
+    let rate = DXGI_RATIONAL { Numerator: 60, Denominator: 1 };
+    let desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+        InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+        InputFrameRate: rate,
+        InputWidth: 1280,
+        InputHeight: 720,
+        OutputFrameRate: rate,
+        OutputWidth: 1280,
+        OutputHeight: 720,
+        Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
+    };
+    // SAFETY: the description outlives the call, and the rest are queries.
+    let support = device.cast::<ID3D11VideoDevice>().and_then(|device| unsafe {
+        device.CreateVideoProcessorEnumerator(&desc)?.CheckVideoProcessorFormat(format)
+    });
+    support.is_ok_and(|s| s & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT.0 as u32 != 0)
 }
 
 /// Backends to try on a GPU, best first.
@@ -181,7 +258,7 @@ fn input_textures(
         Height: settings.height,
         MipLevels: 1,
         ArraySize: 1,
-        Format: if settings.ten_bit { DXGI_FORMAT_P010 } else { DXGI_FORMAT_NV12 },
+        Format: settings.input_format(),
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
         Usage: D3D11_USAGE_DEFAULT,
         BindFlags: bind as u32,
@@ -198,11 +275,48 @@ fn input_textures(
     Ok(textures)
 }
 
-/// Whether the GPU can encode `codec`.
-pub fn supports(vendor: u32, device: &ID3D11Device, codec: VideoCodec) -> bool {
-    // The smallest session that every driver accepts. Opening it is the only
+/// Whether the GPU can encode `codec`, with the colour of every pixel if
+/// `full_colour` is set.
+///
+/// On an Intel GPU without oneVPL this opens a second encoder of Windows next to
+/// the one of the recording. Two that encode at once crashed in the tests, but
+/// opening one did no harm.
+pub fn supports(vendor: u32, device: &ID3D11Device, codec: VideoCodec, full_colour: bool) -> bool {
+    // A small session that every driver accepts. Only opening it gives an
     // answer that can be trusted.
+    let (width, height) = (1280, 720);
     let settings =
-        Settings { codec, width: 1280, height: 720, fps: 60, ten_bit: false, quantiser: 40 };
-    open(vendor, device, &settings).is_ok()
+        Settings { codec, width, height, fps: 60, ten_bit: false, full_colour, quantiser: 40 };
+    // Through Windows there is no full colour, so nothing needs to be opened.
+    let mut able =
+        backends(vendor).iter().filter(|b| !full_colour || **b != Backend::MediaFoundation);
+    able.any(|backend| {
+        let encoder = backend.open(device, &settings);
+        encoder.is_ok_and(|encoder| encoder.input_format() == settings.input_format())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_gpu_gets_as_much_as_it_can_do() {
+        let opened = |wanted, works: &[(bool, bool)]| {
+            let missing = || Error::RuntimeMissing("format".into());
+            most(wanted, |c| works.contains(&c).then_some(c).ok_or_else(missing)).ok()
+        };
+        let (plain, ten, full, both) = ((false, false), (true, false), (false, true), (true, true));
+        assert_eq!(opened(both, &[plain, ten, full, both]), Some(both));
+        assert_eq!(opened(both, &[plain, ten, full]), Some(full));
+        assert_eq!(opened(both, &[plain, ten]), Some(ten));
+        assert_eq!(opened(both, &[plain]), Some(plain));
+        // Nobody gets more than they want.
+        assert_eq!(opened(ten, &[plain, full, both]), Some(plain));
+        assert_eq!(opened(full, &[plain, ten, both]), Some(plain));
+        assert_eq!(opened(plain, &[ten, full, both]), None);
+        // Without another try, because the device is gone.
+        let lost = most(both, |c| if c == both { Err(Error::DeviceLost) } else { Ok(()) });
+        assert!(matches!(lost, Err(Error::DeviceLost)));
+    }
 }

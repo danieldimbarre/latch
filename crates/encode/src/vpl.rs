@@ -229,9 +229,16 @@ impl VplEncoder {
     unsafe fn configure(&mut self, settings: &Settings, tools: Tools) -> Result<(), Error> {
         let (codec_id, profile) = match (settings.codec, settings.ten_bit) {
             (VideoCodec::Av1, _) => (b"AV1 ", 1),
+            (VideoCodec::Hevc, _) if settings.full_colour => (b"HEVC", 4),
             (VideoCodec::Hevc, false) => (b"HEVC", 1),
             (VideoCodec::Hevc, true) => (b"HEVC", 2),
             (VideoCodec::H264, _) => (b"AVC ", 100),
+        };
+        let format = match (settings.ten_bit, settings.full_colour) {
+            (false, false) => b"NV12",
+            (true, false) => b"P010",
+            (false, true) => b"AYUV",
+            (true, true) => b"Y410",
         };
         let depth = if settings.ten_bit { 10 } else { 8 };
         // For HEVC the runtime subtracts six again for every bit above eight.
@@ -255,10 +262,11 @@ impl VplEncoder {
             QPP: quantiser,
             QPB: quantiser,
             FrameInfo: FrameInfo {
-                FourCC: fourcc(if settings.ten_bit { b"P010" } else { b"NV12" }),
+                FourCC: fourcc(format),
                 BitDepthLuma: depth,
                 BitDepthChroma: depth,
-                Shift: settings.ten_bit as u16,
+                // P010 has its ten bits at the upper end of sixteen.
+                Shift: (format == b"P010") as u16,
                 Width: settings.width.next_multiple_of(16) as u16,
                 Height: settings.height.next_multiple_of(8) as u16,
                 CropW: settings.width as u16,
@@ -268,7 +276,7 @@ impl VplEncoder {
                 AspectRatioW: 1,
                 AspectRatioH: 1,
                 PicStruct: 1,
-                ChromaFormat: 1,
+                ChromaFormat: if settings.full_colour { 3 } else { 1 },
                 ..Default::default()
             },
             ..Default::default()
@@ -340,9 +348,10 @@ impl VplEncoder {
             })
             .collect();
         self.summary = format!(
-            "Intel VPL, {:?}{} {}x{} at {} fps, quantiser {}, {} B-frames{}{}",
+            "Intel VPL, {:?}{}{} {}x{} at {} fps, quantiser {}, {} B-frames{}{}",
             settings.codec,
             if settings.ten_bit { " 10 bit" } else { "" },
+            if settings.full_colour { " 4:4:4" } else { "" },
             settings.width,
             settings.height,
             settings.fps,

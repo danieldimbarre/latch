@@ -33,6 +33,7 @@ pub const CODEC_AV1: GUID = GUID::from_u128(0x0a352289_0aa7_4759_862d_5d15cd16d2
 pub const PROFILE_H264_HIGH: GUID = GUID::from_u128(0xe7cbc309_4f7a_4b89_af2a_d537c92be310);
 pub const PROFILE_HEVC_MAIN: GUID = GUID::from_u128(0xb514c39a_b55b_40fa_878f_f1253b4dfdec);
 pub const PROFILE_HEVC_MAIN10: GUID = GUID::from_u128(0xfa4d2b6c_3a5b_411a_8018_0a3f5e3c9be5);
+pub const PROFILE_HEVC_FREXT: GUID = GUID::from_u128(0x51ec32b5_1b4c_453c_9cbd_b616bd621341);
 pub const PROFILE_AV1_MAIN: GUID = GUID::from_u128(0x5f2a39f5_f14e_4f95_9a9e_b76d568fcf97);
 pub const PRESET_P4: GUID = GUID::from_u128(0x90a7b826_df06_4862_b9d2_cd6d73a08681);
 
@@ -55,12 +56,14 @@ pub const PIC_FLAG_EOS: u32 = 8;
 pub const INFINITE_GOP: u32 = u32::MAX;
 pub const FORMAT_NV12: u32 = 1;
 pub const FORMAT_P010: u32 = 0x10000;
+pub const FORMAT_AYUV: u32 = 0x400_0000;
 pub const B_REF_MIDDLE: u32 = 2;
 
 pub const CAPS_MAX_B_FRAMES: u32 = 0;
 pub const CAPS_WIDTH_MAX: u32 = 16;
 pub const CAPS_HEIGHT_MAX: u32 = 17;
 pub const CAPS_ASYNC: u32 = 30;
+pub const CAPS_YUV444: u32 = 33;
 pub const CAPS_TEN_BIT: u32 = 39;
 pub const CAPS_B_REF: u32 = 43;
 
@@ -69,6 +72,7 @@ pub const H264_REPEAT_HEADERS: u32 = 1 << 12;
 pub const HEVC_FORMAT_MASK: u32 = 0x1f << 9;
 pub const HEVC_REPEAT_HEADERS: u32 = 1 << 7;
 pub const HEVC_CHROMA_420: u32 = 1 << 9;
+pub const HEVC_CHROMA_444: u32 = 3 << 9;
 pub const HEVC_TEN_BIT: u32 = 2 << 11;
 pub const AV1_FORMAT_MASK: u32 = 3 << 7 | 0x3f << 12;
 pub const AV1_REPEAT_HEADERS: u32 = 1 << 5;

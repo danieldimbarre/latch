@@ -21,6 +21,8 @@ pub struct VideoFormat {
     pub width: u32,
     pub height: u32,
     pub ten_bit: bool,
+    /// The colour of every pixel instead of every fourth.
+    pub full_colour: bool,
     /// AV1: the sequence header OBU. HEVC and H.264: parameter set NAL units
     /// in Annex B form.
     pub headers: Vec<u8>,

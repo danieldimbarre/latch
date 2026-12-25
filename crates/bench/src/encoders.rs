@@ -65,6 +65,7 @@ pub fn run(
             height: size.1,
             fps: config.capture.fps,
             ten_bit: false,
+            full_colour: false,
             quantiser: config.video.quality.quantiser(*codec),
         };
         let result = attempt(*backend, &target, &settings, &film, &clock);

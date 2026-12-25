@@ -12,7 +12,11 @@ use latch_encode::{Backend, Settings, backends};
 use latch_mux::{Movie, header};
 use windows::Win32::{
     Foundation::HMODULE,
-    Graphics::{Direct3D::*, Direct3D11::*, Dxgi::*},
+    Graphics::{
+        Direct3D::*,
+        Direct3D11::*,
+        Dxgi::{Common::*, *},
+    },
 };
 
 /// The encoder that Intel registers in Windows crashes when a process runs two
@@ -47,20 +51,43 @@ fn device() -> (u32, ID3D11Device, ID3D11DeviceContext) {
     }
 }
 
+/// A picture of `size` in one of the input formats, and its bytes per row. It
+/// shows a grid without colour that moves four pixels per frame.
+fn grid(format: DXGI_FORMAT, (width, height): (u32, u32), n: u32) -> (Vec<u8>, u32) {
+    let luma = |i: u32| if (i % width + n * 4) / 64 % 2 == i / width / 64 % 2 { 60 } else { 180 };
+    let pixels = 0..width * height;
+    let planes = || pixels.clone().map(luma).chain((0..width * height / 2).map(|_| 128));
+    match format {
+        DXGI_FORMAT_NV12 => (planes().collect(), width),
+        DXGI_FORMAT_P010 => (planes().flat_map(|v| [0, v]).collect(), width * 2),
+        DXGI_FORMAT_AYUV => (pixels.flat_map(|i| [128, 128, luma(i), 255]).collect(), width * 4),
+        DXGI_FORMAT_Y410 => {
+            let pixel = |i| (3 << 30 | 512 << 20 | (luma(i) as u32) << 12 | 512).to_le_bytes();
+            (pixels.flat_map(pixel).collect(), width * 4)
+        }
+        other => panic!("unexpected format {other:?}"),
+    }
+}
+
 /// Encodes one frame at each of `at`, counted in frames.
-fn run(backend: Backend, codec: VideoCodec, ten_bit: bool, quantiser: u16, at: &[i64], name: &str) {
+fn run(backend: Backend, settings: Settings, at: &[i64], name: &str) {
     let (_, device, context) = device();
-    let (width, height) = (1280u32, 720u32);
-    let settings = Settings { codec, width, height, fps: FPS, ten_bit, quantiser };
+    let (codec, size) = (settings.codec, (settings.width, settings.height));
     let mut encoder = match backend.open(&device, &settings) {
         Ok(encoder) => encoder,
         // Drivers may leave codecs out here. The preferred backend may not.
         Err(e) if backend == Backend::MediaFoundation => {
-            return println!("Media Foundation, {codec:?}, ten bit {ten_bit}: {e}");
+            return println!("Media Foundation, {codec:?}: {e}");
         }
         Err(e) => panic!("{backend:?}, {codec:?}: {e}"),
     };
     println!("{}", encoder.describe());
+    let format = encoder.input_format();
+    if backend != Backend::MediaFoundation {
+        assert_eq!(format, settings.input_format(), "{codec:?}");
+    }
+    // The grid looks the same after 32 frames.
+    let pictures: Vec<_> = (0..32).map(|n| grid(format, size, n)).collect();
 
     let mut ring = Ring::new(Limits { seconds: 60, max_bytes: u64::MAX }, 0, false);
     let mut times = Vec::new();
@@ -80,21 +107,12 @@ fn run(backend: Backend, codec: VideoCodec, ten_bit: bool, quantiser: u16, at: &
             data: e.data,
         });
     };
-    let bytes = if ten_bit { 2 } else { 1 };
-    let mut picture = vec![0u8; (width * height * 3 / 2) as usize * bytes];
     for (n, at) in at.iter().enumerate() {
-        let n = n as u32;
-        // A grid that moves four pixels per frame, on grey chroma.
-        for (i, sample) in picture.chunks_exact_mut(bytes).enumerate() {
-            let (x, y) = (i as u32 % width, i as u32 / width);
-            let luma = if (x + n * 4) / 64 % 2 == y / 64 % 2 { 60 } else { 180 };
-            sample[bytes - 1] = if y < height { luma } else { 128 };
-        }
+        let (picture, pitch) = &pictures[n % pictures.len()];
         let surface = encoder.free_surface().expect("the pool is too small");
         unsafe {
-            let pitch = width * bytes as u32;
             let target = &encoder.surfaces()[surface];
-            context.UpdateSubresource(target, 0, None, picture.as_ptr().cast(), pitch, 0);
+            context.UpdateSubresource(target, 0, None, picture.as_ptr().cast(), *pitch, 0);
             context.Flush();
         }
         encoder.encode(surface, at * FRAME, &mut store).unwrap();
@@ -128,7 +146,9 @@ fn run(backend: Backend, codec: VideoCodec, ten_bit: bool, quantiser: u16, at: &
         })
         .unwrap();
     if let Some(folder) = std::env::var_os("LATCH_KEEP") {
-        let name = format!("{backend:?}-{codec:?}{}{name}.mp4", if ten_bit { "10" } else { "" });
+        let bits = if settings.ten_bit { "10" } else { "" };
+        let colour = if settings.full_colour { "-444" } else { "" };
+        let name = format!("{backend:?}-{codec:?}{bits}{colour}{name}.mp4");
         std::fs::write(std::path::Path::new(&folder).join(name), file).unwrap();
     }
 }
@@ -139,11 +159,27 @@ fn every_codec(backend: Backend) {
     // One second of motion, eight with a frame every half second, one of motion.
     let quiet: Vec<_> = (0..60).chain((60..540).step_by(30)).chain(540..600).collect();
     for (at, name) in [(&steady, ""), (&quiet, "-quiet")] {
-        run(backend, VideoCodec::Av1, false, 80, at, name);
-        run(backend, VideoCodec::Av1, true, 80, at, name);
-        run(backend, VideoCodec::Hevc, false, 25, at, name);
-        run(backend, VideoCodec::Hevc, true, 25, at, name);
-        run(backend, VideoCodec::H264, false, 25, at, name);
+        for (codec, ten_bit, full_colour, quantiser) in [
+            (VideoCodec::Av1, false, false, 80),
+            (VideoCodec::Av1, true, false, 80),
+            (VideoCodec::Hevc, false, false, 25),
+            (VideoCodec::Hevc, true, false, 25),
+            (VideoCodec::Hevc, false, true, 25),
+            (VideoCodec::Hevc, true, true, 25),
+            (VideoCodec::H264, false, false, 25),
+        ] {
+            let missing = match backend {
+                Backend::Vpl => false,
+                Backend::Nvenc => ten_bit && full_colour,
+                Backend::MediaFoundation => full_colour,
+            };
+            if !missing {
+                let (width, height, fps) = (1280, 720, FPS);
+                let settings =
+                    Settings { codec, width, height, fps, ten_bit, full_colour, quantiser };
+                run(backend, settings, at, name);
+            }
+        }
     }
 }
 
@@ -164,9 +200,9 @@ fn every_rate(backend: Backend) {
     let _turn = turn();
     let (_, device, _) = device();
     for fps in [24, 90, 144, 165, 240] {
-        let codec = VideoCodec::Hevc;
-        let settings =
-            Settings { codec, width: 640, height: 360, fps, ten_bit: false, quantiser: 30 };
+        let (codec, width, height) = (VideoCodec::Hevc, 640, 360);
+        let (ten_bit, full_colour) = (false, false);
+        let settings = Settings { codec, width, height, fps, ten_bit, full_colour, quantiser: 30 };
         let mut encoder = backend.open(&device, &settings).unwrap();
         let mut times = Vec::new();
         let mut store = |e: latch_encode::Encoded<'_>| {
