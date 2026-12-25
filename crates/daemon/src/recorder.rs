@@ -859,7 +859,7 @@ impl<'a> VideoThread<'a> {
             // Without a free surface the GPU is far behind. No new picture is
             // taken then, so that it can catch up.
             if let (Some(source), Some(surface)) = (&mut capture, encoder.free_surface()) {
-                let picture = source.next(patience);
+                let picture = source.next(patience, self.frame());
                 now = self.ticker.catch_up();
                 let taken = match picture {
                     Ok(Some(picture)) => {
@@ -931,9 +931,14 @@ impl<'a> VideoThread<'a> {
         }
     }
 
+    /// The length of a frame.
+    fn frame(&self) -> Duration {
+        Duration::from_secs(1) / self.config.capture.fps
+    }
+
     /// Notes how long Windows had to wait for a picture.
     fn held(&mut self, time: Duration) {
-        if self.direct.held(time, Duration::from_secs(1) / self.config.capture.fps) {
+        if self.direct.held(time, self.frame()) {
             log!("the GPU is slow, so pictures are copied before they are encoded");
         }
     }

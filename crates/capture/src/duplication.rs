@@ -1,6 +1,6 @@
 //! DXGI desktop duplication.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::{
     Win32::Graphics::{
@@ -141,7 +141,27 @@ impl Duplication {
 
     /// The next picture, as soon as the desktop changes within `wait`. A waiting
     /// thread costs nothing.
-    pub fn next(&mut self, wait: Duration) -> Result<Option<Picture<'_>>, Error> {
+    ///
+    /// Windows also wakes it when the mouse moves a cursor that nobody can see,
+    /// and that can happen a thousand times per second. So it looks again four
+    /// times per `frame` of the recording and not at once.
+    pub fn next(&mut self, wait: Duration, frame: Duration) -> Result<Option<Picture<'_>>, Error> {
+        let start = Instant::now();
+        loop {
+            let rest = wait.saturating_sub(start.elapsed());
+            if let Some((desktop, count, held)) = self.look(rest)? {
+                return Ok(Some(Picture { source: self, desktop, count, _held: held }));
+            }
+            let rest = wait.saturating_sub(start.elapsed());
+            if rest < Duration::from_millis(1) {
+                return Ok(None);
+            }
+            std::thread::sleep(rest.min(frame / 4));
+        }
+    }
+
+    /// What Windows reports next, or nothing if that does not change the picture.
+    fn look(&mut self, wait: Duration) -> Result<Option<(ID3D11Texture2D, u32, Held)>, Error> {
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource: Option<IDXGIResource> = None;
         let wait = wait.as_millis() as u32;
@@ -178,7 +198,7 @@ impl Duplication {
             return Ok(None);
         }
         self.started = true;
-        Ok(Some(Picture { source: self, desktop, count: info.AccumulatedFrames, _held: held }))
+        Ok(Some((desktop, info.AccumulatedFrames, held)))
     }
 
     /// Whether this is the kind of texture that was asked for. Some drivers
@@ -229,7 +249,6 @@ impl Picture<'_> {
 mod tests {
     use super::*;
     use crate::processor::tests::{BGRA, TARGET, pixel, texture};
-    use std::time::Instant;
 
     /// A new capture first hands over a black texture. And a game may change the
     /// mode right after the size of the monitor was read.
@@ -251,7 +270,8 @@ mod tests {
                 assert!(!capture.started());
                 loop {
                     assert!(opened.elapsed() < Duration::from_secs(2), "no picture");
-                    if let Some(picture) = capture.next(Duration::from_millis(100)).unwrap() {
+                    let (wait, frame) = (Duration::from_millis(100), Duration::from_millis(16));
+                    if let Some(picture) = capture.next(wait, frame).unwrap() {
                         assert!(picture.source.processor.same);
                         picture.convert(0).unwrap();
                         break;
