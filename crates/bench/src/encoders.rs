@@ -74,7 +74,8 @@ pub fn run(
             full_colour: config.video.full_colour,
             quantiser: config.video.quality.quantiser(*codec),
         };
-        // The recording does without oneVPL too if this works.
+        // The recording does without oneVPL too if this works, unless too much went
+        // wrong with it before.
         let monitor = &target.monitor;
         let own = *backend == Backend::Vpl
             && knows_driver(monitor.vendor, monitor.device, settings.codec)
@@ -238,6 +239,13 @@ fn attempt(
     }
 
     recording.reads_film = reads_film;
+    // If the GPU is too slow for that, a recording finds it out with the first 30
+    // pictures. What it does from then on is measured.
+    let settled = recording.frames + 36;
+    while reads_film && recording.frames < settled {
+        recording.walk(Duration::from_millis(50))?;
+    }
+
     let (first, (count, bytes)) = (recording.frames, recording.written[0]);
     let mut walked = Ok(());
     let spent = clock.time(|| walked = recording.walk(WALK));
