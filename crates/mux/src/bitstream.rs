@@ -96,10 +96,25 @@ pub fn av1_config(header: &[u8], ten_bit: bool) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Where the first start code begins. A large frame has one at its beginning and
+/// none in the rest, so this looks at many places together.
+fn start_code(data: &[u8]) -> Option<usize> {
+    const PLACES: usize = 32;
+    let mut at = 0;
+    while let Some(part) = data[at..].first_chunk::<{ PLACES + 2 }>() {
+        let begins = |i: usize| (part[i] | part[i + 1] | (part[i + 2] ^ 1)) == 0;
+        // A loop that always runs to its end becomes a few vector instructions.
+        if (0..PLACES).fold(false, |found, i| found | begins(i)) {
+            break;
+        }
+        at += PLACES;
+    }
+    data[at..].windows(3).position(|w| w == [0, 0, 1]).map(|i| at + i)
+}
+
 /// Iterates over NAL units of an Annex B stream, without start codes.
 fn nal_units(data: &[u8]) -> impl Iterator<Item = &[u8]> {
-    let code =
-        |from: usize| data.get(from..)?.windows(3).position(|w| w == [0, 0, 1]).map(|i| from + i);
+    let code = |from: usize| start_code(data.get(from..)?).map(|i| from + i);
     let mut next = code(0);
     std::iter::from_fn(move || {
         let start = next? + 3;
@@ -256,6 +271,21 @@ mod tests {
     fn truncated_obus_do_not_panic() {
         for unit in [&[][..], &[0x0a], &[0x0a, 0x80], &[0x0a, 200, 1], &[0x0a, 0xff, 0xff]] {
             assert_eq!(av1_sequence_header(unit), None);
+        }
+    }
+
+    #[test]
+    fn a_start_code_is_found_at_every_place() {
+        for len in 0..120 {
+            // Full of rows that only look like one.
+            let quiet: Vec<u8> = (0..len).map(|i| [0, 0, 2, 0, 1][i % 5]).collect();
+            assert_eq!(start_code(&quiet), None, "{len}");
+            for at in 0..len.saturating_sub(2) {
+                let mut data = quiet.clone();
+                data[at..at + 3].copy_from_slice(&[0, 0, 1]);
+                let first = data.windows(3).position(|w| w == [0, 0, 1]);
+                assert_eq!(start_code(&data), first, "{at} of {len}");
+            }
         }
     }
 
