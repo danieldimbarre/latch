@@ -1,16 +1,13 @@
 //! Which program is active, and whether it covers the monitor that is recorded.
 
-use std::{ffi::c_void, path::PathBuf};
+use std::path::PathBuf;
 
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, HWND, RECT},
+        Foundation::{CloseHandle, HWND, LPARAM, RECT},
         Graphics::{
             Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
-            Gdi::{
-                DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW,
-                MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW, MonitorFromWindow,
-            },
+            Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW},
         },
         Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW},
         System::Threading::{
@@ -22,7 +19,7 @@ use windows::{
             MONITORINFOF_PRIMARY,
         },
     },
-    core::{HSTRING, PWSTR, w},
+    core::{BOOL, HSTRING, PWSTR, w},
 };
 
 use crate::clip::safe_name;
@@ -37,58 +34,67 @@ fn class(window: HWND) -> String {
     String::from_utf16_lossy(&name[..len])
 }
 
-/// Whether a monitor of this name is connected and in use.
-fn is_connected(name: &str) -> bool {
-    let mut mode = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
-    // SAFETY: the size of the structure is set, as the call requires.
-    let found = unsafe {
-        EnumDisplaySettingsW(&HSTRING::from(name), ENUM_CURRENT_SETTINGS, &mut mode).as_bool()
-    };
-    found && mode.dmPelsWidth > 0
+struct Monitor {
+    name: String,
+    primary: bool,
+    area: RECT,
 }
 
-/// Whether the monitor `name` is the one that is recorded when the configuration
-/// asks for `wanted`: empty for the primary monitor, which also stands in for one
-/// that is not connected.
-fn is_recorded(name: &str, primary: bool, wanted: &str) -> bool {
-    name == wanted || (primary && (wanted.is_empty() || !is_connected(wanted)))
+/// The monitors that make up the desktop.
+fn monitors() -> Vec<Monitor> {
+    unsafe extern "system" fn add(monitor: HMONITOR, _: HDC, _: *mut RECT, to: LPARAM) -> BOOL {
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        if GetMonitorInfoW(monitor, (&raw mut info).cast()).as_bool() {
+            let end = info.szDevice.iter().position(|c| *c == 0).unwrap_or(info.szDevice.len());
+            (*(to.0 as *mut Vec<Monitor>)).push(Monitor {
+                name: String::from_utf16_lossy(&info.szDevice[..end]),
+                primary: info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
+                area: info.monitorInfo.rcMonitor,
+            });
+        }
+        true.into()
+    }
+    let mut found = Vec::new();
+    // SAFETY: Windows calls the function only until this call returns.
+    unsafe {
+        let _ = EnumDisplayMonitors(None, None, Some(add), LPARAM(&raw mut found as isize));
+    }
+    found
+}
+
+/// Whether a window covers the whole monitor called `wanted`. The primary monitor
+/// takes the place of one that is not connected, and is meant by an empty name.
+fn covers(window: RECT, wanted: &str, monitors: &[Monitor]) -> bool {
+    let named = monitors.iter().find(|m| m.name == wanted);
+    named.or_else(|| monitors.iter().find(|m| m.primary)).is_some_and(|m| {
+        window.left <= m.area.left
+            && window.top <= m.area.top
+            && window.right >= m.area.right
+            && window.bottom >= m.area.bottom
+    })
 }
 
 /// Whether the active window covers the whole monitor that is recorded, taskbar
 /// included. `wanted` is the monitor in the configuration.
 pub fn is_fullscreen(wanted: &str) -> bool {
+    let mut area = RECT::default();
     // SAFETY: a window that disappears makes the calls fail, nothing else.
     unsafe {
         let window = GetForegroundWindow();
-        if window.is_invalid() || SHELL.contains(&class(window).as_str()) {
+        // A maximised window covers everything if the taskbar hides itself.
+        if window.is_invalid()
+            || IsZoomed(window).as_bool()
+            || SHELL.contains(&class(window).as_str())
+        {
             return false;
         }
-        let mut area = RECT::default();
-        let to: *mut c_void = (&raw mut area).cast();
-        let size = size_of::<RECT>() as u32;
+        let (to, size) = ((&raw mut area).cast(), size_of::<RECT>() as u32);
         if DwmGetWindowAttribute(window, DWMWA_EXTENDED_FRAME_BOUNDS, to, size).is_err() {
             return false;
         }
-        let mut info = MONITORINFOEXW::default();
-        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
-        let monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
-        if !GetMonitorInfoW(monitor, (&raw mut info).cast::<MONITORINFO>()).as_bool() {
-            return false;
-        }
-        let end = info.szDevice.iter().position(|c| *c == 0).unwrap_or(info.szDevice.len());
-        let name = String::from_utf16_lossy(&info.szDevice[..end]);
-        let primary = info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0;
-        if !is_recorded(&name, primary, wanted) {
-            return false;
-        }
-        let all = info.monitorInfo.rcMonitor;
-        let covers = area.left <= all.left
-            && area.top <= all.top
-            && area.right >= all.right
-            && area.bottom >= all.bottom;
-        // A maximised window covers everything if the taskbar hides itself.
-        covers && !IsZoomed(window).as_bool()
     }
+    covers(area, wanted, &monitors())
 }
 
 /// A file name for the active program: its description or, if it has none, the
@@ -152,13 +158,37 @@ mod tests {
 
     #[test]
     fn only_the_recorded_monitor_counts() {
-        let (one, two, missing) = (r"\\.\DISPLAY1", r"\\.\DISPLAY2", r"\\.\DISPLAY99");
-        assert!(is_recorded(one, true, "") && !is_recorded(two, false, ""));
-        assert!(is_recorded(two, false, two) && !is_recorded(two, false, one));
-        // The primary monitor replaces one that is missing, but no other.
-        assert!(is_recorded(one, true, missing) && !is_recorded(two, false, missing));
+        let area = |left, top, width, height| RECT {
+            left,
+            top,
+            right: left + width,
+            bottom: top + height,
+        };
+        let monitor = |name: &str, primary, area| Monitor { name: name.into(), primary, area };
+        let (one, two) = (area(0, 0, 1920, 1080), area(1920, 0, 2560, 1440));
+        let all = [monitor("two", false, two), monitor("one", true, one)];
+        for (window, on_one, on_two) in [
+            (one, true, false),
+            (two, false, true),
+            (area(0, 0, 4480, 1440), true, true),
+            (area(0, 0, 1920, 1040), false, false),
+        ] {
+            assert_eq!(covers(window, "one", &all), on_one);
+            assert_eq!(covers(window, "two", &all), on_two);
+            // The primary monitor.
+            assert_eq!(covers(window, "", &all), on_one);
+            assert_eq!(covers(window, "not connected", &all), on_one);
+        }
+        assert!(!covers(one, "", &[]));
+    }
+
+    #[test]
+    fn knows_the_monitors_by_the_names_in_the_configuration() {
+        let found = monitors();
         for monitor in latch_capture::monitors().unwrap_or_default() {
-            assert!(!is_recorded("the primary one", true, &monitor.id), "{}", monitor.id);
+            let same = found.iter().find(|m| m.name == monitor.id).expect(&monitor.id);
+            assert_eq!(same.primary, monitor.primary);
+            assert!(covers(same.area, &monitor.id, &found));
         }
     }
 
