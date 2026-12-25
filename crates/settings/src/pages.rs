@@ -320,7 +320,8 @@ fn cost(app: &mut App, ui: &mut Ui, state: &State) {
         let enough = AMOUNTS.into_iter().find(|a| *a as f64 >= total * 1.2);
         let enough = enough.unwrap_or(AMOUNTS[AMOUNTS.len() - 1]);
         let at = pos2(rect.right() + 12.0, rect.center().y);
-        if link(ui, at, 14.0, &format!("Aumentar para {}", size(enough as f64))).clicked() {
+        let words = format!("Aumentar para {}", size(enough as f64));
+        if enough > buffer.max_mb && link(ui, at, 14.0, &words).clicked() {
             buffer.max_mb = enough;
         }
         return;
