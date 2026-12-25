@@ -19,6 +19,8 @@ Proven for frames and buffers of any size:
   a frame may fill it.
 * `zeros_behind`: 16 zeros at any place are behind the data. So any other way to search is right
   too.
+* `same_code`: to look for the start code of the next unit at many places together finds the same
+  one as to look at one place after the other (`start_code` in `crates/mux/src/bitstream.rs`).
 
 The examples at the end show that the zeros behind the data and the clearing are needed.
 
@@ -274,6 +276,58 @@ theorem every_frame {size : Nat} {frames : List (List (List UInt8))}
       rw [zeros, zeros, List.replicate_append_replicate, Nat.add_sub_cancel' (by omega), zeros]
     simp only [deliver, whole, found, List.take_left, List.drop_left, clear, rest]
 
+/-! ## Where a unit begins -/
+
+/-- Whether a start code begins at place `i`. -/
+def begins (b : List UInt8) (i : Nat) : Bool := (b.drop i).take 3 = [0, 0, 1]
+
+/-- The places where one fits. -/
+def places (b : List UInt8) : Nat := b.length - 2
+
+/-- One place after the other, `left` of them from `i` on. -/
+def plain (b : List UInt8) : Nat → Nat → Option Nat
+  | 0, _ => none
+  | left + 1, i => if begins b i then some i else plain b left (i + 1)
+
+/-- `many` places together, as long as so many are left and no start code begins there. Then, or
+after `turns`, one after the other. -/
+def together (b : List UInt8) (many : Nat) : Nat → Nat → Option Nat
+  | 0, i => plain b (places b - i) i
+  | turns + 1, i =>
+    if i + many ≤ places b ∧ ∀ k < many, begins b (i + k) = false then
+      together b many turns (i + many)
+    else plain b (places b - i) i
+
+theorem plain_skips {b : List UInt8} {many i : Nat} (left : Nat)
+    (none_ : ∀ k < many, begins b (i + k) = false) :
+    plain b (many + left) i = plain b left (i + many) := by
+  induction many generalizing i with
+  | zero => simp
+  | succ many ih =>
+    have here : begins b i = false := none_ 0 (by omega)
+    have rest := ih (i := i + 1) fun k hk => by
+      have := none_ (k + 1) (by omega)
+      rwa [show i + 1 + k = i + (k + 1) by omega]
+    rw [show many + 1 + left = many + left + 1 by omega, plain, here]
+    simp only [Bool.false_eq_true, ite_false, rest]
+    rw [show i + 1 + many = i + (many + 1) by omega]
+
+/-- **Both ways find the same start code**, the first one, however many places are looked at
+together. -/
+theorem same_code (b : List UInt8) (many turns : Nat) :
+    together b many turns 0 = plain b (places b) 0 := by
+  have (i : Nat) : together b many turns i = plain b (places b - i) i := by
+    induction turns generalizing i with
+    | zero => rfl
+    | succ turns ih =>
+      rw [together]
+      split
+      · next h =>
+        rw [ih, ← plain_skips _ h.2]
+        rw [show many + (places b - (i + many)) = places b - i by omega]
+      · rfl
+  exact this 0
+
 /-! ## Nothing of that can be left out -/
 
 /-- With 14 zeros behind the data, their last byte can be lost. -/
@@ -293,3 +347,4 @@ end Latch.Scan
 #print axioms Latch.Scan.frame_end
 #print axioms Latch.Scan.nothing_written
 #print axioms Latch.Scan.every_frame
+#print axioms Latch.Scan.same_code
