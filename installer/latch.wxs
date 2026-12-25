@@ -7,7 +7,9 @@
   <Package Name="Latch" Manufacturer="Latch" Version="$(Version)" Language="1046" Codepage="1252"
            Scope="perUser" UpgradeCode="EBF5676D-873C-4F4F-88C8-8DD8687078F1">
     <SummaryInformation Description="Replay instantâneo para Windows" />
-    <MajorUpgrade AllowSameVersionUpgrades="yes"
+    <!-- The old version is removed as a part of the installation. If the new one
+         fails or is cancelled, Windows Installer brings the old one back. -->
+    <MajorUpgrade Schedule="afterInstallInitialize" AllowSameVersionUpgrades="yes"
                   DowngradeErrorMessage="Uma versão mais nova do Latch já está instalada." />
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
 
