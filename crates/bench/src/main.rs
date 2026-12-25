@@ -2,17 +2,27 @@
 //! decides which drive is measured. `--maximum`, `--ten-bit` and `--full-colour`
 //! ask for a better picture. `latch-bench --pipe` talks to the settings window.
 
-use std::io::{stdin, stdout};
+use std::{
+    io::{stdin, stdout},
+    process::ExitCode,
+};
 
 use latch_bench::{Event, Report, advise, run};
+use latch_capture::Target;
 use latch_core::{
     config::{Config, Quality},
     ipc,
 };
 
-fn main() {
+fn main() -> ExitCode {
+    let device = |monitor: &str| Target::open(monitor).map(|target| target.device);
+    if let Some(code) = latch_encode::answer_check(device) {
+        return code;
+    }
     if std::env::args().nth(1).as_deref() == Some("--pipe") {
-        let Ok(config) = ipc::receive::<String>(&mut stdin().lock()) else { return };
+        let Ok(config) = ipc::receive::<String>(&mut stdin().lock()) else {
+            return ExitCode::FAILURE;
+        };
         let config = toml::from_str(&config).unwrap_or_default();
         run(&config, &mut |event| {
             // Nobody listens any more: the window was closed.
@@ -20,7 +30,7 @@ fn main() {
                 std::process::exit(0);
             }
         });
-        return;
+        return ExitCode::SUCCESS;
     }
     let mut config = Config::default();
     config.save.dir = std::env::temp_dir();
@@ -38,6 +48,7 @@ fn main() {
         Event::Failed(e) => fail(&e),
         Event::Done(report) => print(&report, &config),
     });
+    ExitCode::SUCCESS
 }
 
 /// Scripts look at the exit code.

@@ -1,22 +1,24 @@
 //! Every way to reach every encoder, one after the other.
 
-use std::time::{Duration, Instant};
+use std::{
+    sync::atomic::AtomicBool,
+    time::{Duration, Instant},
+};
 
 use latch_capture::{Processor, Target};
 use latch_core::{
     config::{Codec, Config, EncoderPath},
     media::TICKS_PER_SECOND,
 };
-use latch_encode::{Backend, Encoder, GOP_SECONDS, Settings, backends};
+use latch_encode::{
+    Backend, Encoded, Encoder, GOP_SECONDS, Settings, backends, check_apart, knows_driver,
+};
 use windows::Win32::Graphics::{
     Direct3D11::{
         D3D11_BIND_RENDER_TARGET, D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC,
         D3D11_USAGE_DEFAULT, ID3D11Texture2D,
     },
-    Dxgi::Common::{
-        DXGI_FORMAT_AYUV, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_P010, DXGI_FORMAT_Y410,
-        DXGI_SAMPLE_DESC,
-    },
+    Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC},
 };
 
 use crate::{
@@ -32,6 +34,8 @@ const SPRINT: Duration = Duration::from_millis(150);
 const SPRINTS: usize = 6;
 /// Length of the run at the speed of the recording.
 const WALK: Duration = Duration::from_millis(600);
+/// One of so many pictures is converted even if the encoder can read them all.
+const CONVERTED: usize = 30;
 /// Length of a run next to a game. The game also runs alone, as often and for
 /// the same time.
 const VISIT: Duration = Duration::from_millis(130);
@@ -72,7 +76,13 @@ pub fn run(
             full_colour: config.video.full_colour,
             quantiser: config.video.quality.quantiser(*codec),
         };
-        let result = attempt(*backend, &target, &settings, config.video.stretch, &film, &clock);
+        // The recording does without oneVPL too if this works.
+        let monitor = &target.monitor;
+        let own = *backend == Backend::Vpl
+            && knows_driver(monitor.vendor, monitor.device, settings.codec)
+            && check_apart(&monitor.id, &settings, &AtomicBool::new(false)).is_ok();
+        let backend = if own { Backend::Intel } else { *backend };
+        let result = attempt(backend, &target, &settings, config.video.stretch, &film, &clock);
         // Any call can be the first one that fails after a reset.
         // SAFETY: a plain query.
         let reset = || unsafe { target.device.GetDeviceRemovedReason() }.is_err();
@@ -119,6 +129,8 @@ struct Recording<'a> {
     encoder: Box<dyn Encoder>,
     processor: Processor,
     film: &'a [ID3D11Texture2D],
+    /// Whether the encoder reads the film itself.
+    direct: bool,
     fps: u32,
     frames: usize,
     /// The surface with the last picture.
@@ -132,23 +144,27 @@ struct Recording<'a> {
 
 impl Recording<'_> {
     fn frame(&mut self) -> Result<(), Error> {
+        let picture = &self.film[order(self.frames)];
+        let pts = self.frames as i64 * TICKS_PER_SECOND / self.fps as i64;
+        self.frames += 1;
+        let written = &mut self.written;
+        let sink = &mut |unit: Encoded<'_>| {
+            let (count, bytes) = &mut written[unit.key as usize];
+            *count += 1;
+            *bytes += unit.data.len();
+        };
+        if self.direct && !self.frames.is_multiple_of(CONVERTED) {
+            return self.encoder.encode_desktop(picture, pts, sink);
+        }
         // Without a free surface the encoder is behind. It gets the last
         // picture again.
         if let Some(surface) = self.encoder.free_surface() {
-            let picture = self.processor.input(&self.film[order(self.frames)])?;
-            self.processor.convert(picture, None, surface)?;
+            self.processor.convert(self.processor.input(picture)?, None, surface)?;
             self.surface = surface;
         } else {
             self.repeated += 1;
         }
-        let pts = self.frames as i64 * TICKS_PER_SECOND / self.fps as i64;
-        self.frames += 1;
-        let written = &mut self.written;
-        self.encoder.encode(self.surface, pts, &mut |unit| {
-            let (count, bytes) = &mut written[unit.key as usize];
-            *count += 1;
-            *bytes += unit.data.len();
-        })
+        self.encoder.encode(self.surface, pts, sink)
     }
 
     /// Records at normal speed.
@@ -172,11 +188,12 @@ fn attempt(
     clock: &Clock,
 ) -> Result<Speed, Error> {
     let encoder = backend.open(&target.device, settings)?;
-    let format = encoder.input_format();
+    let screen = (target.monitor.width, target.monitor.height);
+    let direct = encoder.reads_desktop() && screen == (settings.width, settings.height);
     let processor = Processor::new(
         &target.device,
         &target.context,
-        (target.monitor.width, target.monitor.height),
+        screen,
         0,
         (settings.width, settings.height),
         stretch,
@@ -186,6 +203,8 @@ fn attempt(
         encoder,
         processor,
         film,
+        // Not at full speed, because it has to wait for every picture.
+        direct: false,
         fps: settings.fps,
         frames: 0,
         surface: 0,
@@ -207,6 +226,7 @@ fn attempt(
         }
     }
 
+    recording.direct = direct;
     let (first, (count, bytes)) = (recording.frames, recording.written[0]);
     let mut walked = Ok(());
     let spent = clock.time(|| walked = recording.walk(WALK));
@@ -251,13 +271,14 @@ fn attempt(
     let typical = &lost[lost.len() / 4..lost.len() - lost.len() / 4];
     let mean = || (typical.iter().sum::<f64>() / typical.len() as f64).max(0.0) as f32;
     let game = (!typical.is_empty()).then(mean);
+    let format = recording.encoder.format();
     Ok(Speed {
         fps: fps as f32,
         cpu_us: cpu_us as f32,
         mbps: mbps as f32,
         kept: (shown as f64 / due).min(1.0) as f32,
         game,
-        ten_bit: matches!(format, DXGI_FORMAT_P010 | DXGI_FORMAT_Y410),
-        full_colour: matches!(format, DXGI_FORMAT_AYUV | DXGI_FORMAT_Y410),
+        ten_bit: format.is_some_and(|f| f.ten_bit),
+        full_colour: format.is_some_and(|f| f.full_colour),
     })
 }
