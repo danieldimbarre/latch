@@ -10,7 +10,7 @@ use crate::config::Config;
 
 /// Bumped on every change to the messages below. Both executables ship
 /// together, so a mismatch means a stale process is still running.
-pub const PROTOCOL: u32 = 2;
+pub const PROTOCOL: u32 = 3;
 
 /// Name of the pipe. It contains the user, because two people can be logged in.
 pub fn pipe_name() -> String {
@@ -61,6 +61,8 @@ pub struct State {
     pub audio_apps: Vec<String>,
     /// Codecs that the GPU can encode.
     pub codecs: Vec<crate::config::Codec>,
+    /// Whether it can keep the colour of every pixel.
+    pub full_colour: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

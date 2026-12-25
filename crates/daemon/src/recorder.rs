@@ -650,7 +650,7 @@ impl<'a> VideoThread<'a> {
             height: size.1,
             fps: self.config.capture.fps,
             ten_bit: video.ten_bit,
-            full_colour: false,
+            full_colour: video.full_colour,
             quantiser: video.quality.quantiser(video.codec),
         };
         let mut encoder = match video.encoder {

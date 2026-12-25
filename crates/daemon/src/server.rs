@@ -182,7 +182,7 @@ pub fn ask(request: &Request) -> Option<Response> {
 /// Fills in what can be chosen. This takes a few hundred milliseconds, so it
 /// must not happen on the main thread.
 fn list_devices(state: &mut ipc::State) {
-    static CODECS: OnceLock<Vec<Codec>> = OnceLock::new();
+    static ABILITIES: OnceLock<(Vec<Codec>, bool)> = OnceLock::new();
     let monitors = latch_capture::monitors().unwrap_or_default();
     state.monitors = monitors
         .into_iter()
@@ -200,15 +200,15 @@ fn list_devices(state: &mut ipc::State) {
         .map(|d| ipc::Device { id: d.id, name: d.name })
         .collect();
     state.audio_apps = latch_audio::playing_apps().unwrap_or_default();
-    let codecs = CODECS.get_or_init(|| {
-        let Ok(target) = latch_capture::Target::open("") else { return Vec::new() };
-        [Codec::Av1, Codec::Hevc, Codec::H264]
-            .into_iter()
-            .filter(|codec| {
-                let vendor = target.monitor.vendor;
-                latch_encode::supports(vendor, &target.device, (*codec).into(), false)
-            })
-            .collect()
+    let abilities = ABILITIES.get_or_init(|| {
+        let Ok(target) = latch_capture::Target::open("") else { return Default::default() };
+        let supports = |codec: Codec, full_colour| {
+            let vendor = target.monitor.vendor;
+            latch_encode::supports(vendor, &target.device, codec.into(), full_colour)
+        };
+        let codecs = [Codec::Av1, Codec::Hevc, Codec::H264];
+        let codecs = codecs.into_iter().filter(|codec| supports(*codec, false)).collect();
+        (codecs, supports(Codec::Hevc, true))
     });
-    state.codecs = codecs.clone();
+    (state.codecs, state.full_colour) = abilities.clone();
 }

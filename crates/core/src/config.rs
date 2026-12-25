@@ -133,6 +133,9 @@ pub struct Video {
     pub encoder: EncoderPath,
     pub quality: Quality,
     pub ten_bit: bool,
+    /// The colour of every pixel instead of every fourth. Only HEVC can do it,
+    /// and not every player opens such a file.
+    pub full_colour: bool,
     pub resolution: Resolution,
     /// Fill the clip with a picture of another shape, such as a game in 4:3,
     /// instead of putting black bars beside it.
@@ -274,6 +277,7 @@ impl Default for Video {
             encoder: EncoderPath::Auto,
             quality: Quality::High,
             ten_bit: false,
+            full_colour: false,
             resolution: Resolution::Screen,
             stretch: false,
         }

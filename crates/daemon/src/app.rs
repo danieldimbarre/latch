@@ -541,6 +541,7 @@ impl App {
                 microphones: Vec::new(),
                 audio_apps: Vec::new(),
                 codecs: Vec::new(),
+                full_colour: false,
             })),
             Request::GetStatus => Response::Status(self.status()),
             Request::SetConfig(config) => match self.reconfigure(config.sanitise()) {
