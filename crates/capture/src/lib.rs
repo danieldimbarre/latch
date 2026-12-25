@@ -27,7 +27,10 @@ use windows::{
                 D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice,
                 ID3D11Device, ID3D11DeviceContext,
             },
-            Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIOutput},
+            Dxgi::{
+                Common::{DXGI_MODE_ROTATION_IDENTITY, DXGI_MODE_ROTATION_UNSPECIFIED},
+                CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIOutput,
+            },
             Gdi::{
                 DEVMODEW, DISPLAY_DEVICEW, ENUM_CURRENT_SETTINGS, EnumDisplayDevicesW,
                 EnumDisplaySettingsW,
@@ -241,6 +244,13 @@ impl Target {
         };
         let [a, b, c, d] = [48, 32, 16, 0].map(|shift| (version >> shift) as u16);
         Some(format!("{a}.{b}.{c}.{d}"))
+    }
+
+    /// Whether Windows shows the desktop the way the panel scans it.
+    pub fn is_upright(&self) -> bool {
+        // SAFETY: a plain query.
+        let turned = unsafe { self.output.GetDesc() }.map(|desc| desc.Rotation);
+        matches!(turned, Ok(DXGI_MODE_ROTATION_IDENTITY | DXGI_MODE_ROTATION_UNSPECIFIED))
     }
 
     /// Whether the GPU was reset or removed since [`Target::open`].

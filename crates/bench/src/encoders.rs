@@ -11,7 +11,7 @@ use latch_core::{
     media::TICKS_PER_SECOND,
 };
 use latch_encode::{
-    Backend, Encoded, Encoder, GOP_SECONDS, Settings, backends, check_apart, knows_driver,
+    Backend, Direct, Encoded, Encoder, GOP_SECONDS, Settings, backends, check_apart, knows_driver,
 };
 use windows::Win32::Graphics::{
     Direct3D11::{
@@ -34,8 +34,6 @@ const SPRINT: Duration = Duration::from_millis(150);
 const SPRINTS: usize = 6;
 /// Length of the run at the speed of the recording.
 const WALK: Duration = Duration::from_millis(600);
-/// One of so many pictures is converted even if the encoder can read them all.
-const CONVERTED: usize = 30;
 /// Length of a run next to a game. The game also runs alone, as often and for
 /// the same time.
 const VISIT: Duration = Duration::from_millis(130);
@@ -81,13 +79,17 @@ pub fn run(
         let own = *backend == Backend::Vpl
             && knows_driver(monitor.vendor, monitor.device, settings.codec)
             && check_apart(&monitor.id, &settings, &AtomicBool::new(false)).is_ok();
-        let backend = if own { Backend::Intel } else { *backend };
-        let result = attempt(backend, &target, &settings, config.video.stretch, &film, &clock);
-        // Any call can be the first one that fails after a reset.
-        // SAFETY: a plain query.
-        let reset = || unsafe { target.device.GetDeviceRemovedReason() }.is_err();
-        if matches!(result, Err(Error::DeviceLost)) || (result.is_err() && reset()) {
-            return Err("a GPU reiniciou durante o teste".into());
+        let attempt = |backend| {
+            let result = attempt(backend, &target, &settings, config, &film, &clock);
+            // Any call can be the first one that fails after a reset.
+            if result.is_err() && (matches!(result, Err(Error::DeviceLost)) || target.is_lost()) {
+                return Err("a GPU reiniciou durante o teste".to_string());
+            }
+            Ok(result)
+        };
+        let mut result = attempt(if own { Backend::Intel } else { *backend })?;
+        if own && result.is_err() {
+            result = attempt(*backend)?;
         }
         trials.push(Trial { codec: *codec, path, result: result.map_err(|e| e.to_string()) });
     }
@@ -129,8 +131,9 @@ struct Recording<'a> {
     encoder: Box<dyn Encoder>,
     processor: Processor,
     film: &'a [ID3D11Texture2D],
-    /// Whether the encoder reads the film itself.
-    direct: bool,
+    direct: Direct,
+    /// Whether the encoder reads the pictures itself that `direct` allows.
+    reads_film: bool,
     fps: u32,
     frames: usize,
     /// The surface with the last picture.
@@ -153,8 +156,11 @@ impl Recording<'_> {
             *count += 1;
             *bytes += unit.data.len();
         };
-        if self.direct && !self.frames.is_multiple_of(CONVERTED) {
-            return self.encoder.encode_desktop(picture, pts, sink);
+        if self.direct.next(TICKS_PER_SECOND / self.fps as i64) && self.reads_film {
+            let start = Instant::now();
+            self.encoder.encode_desktop(picture, pts, sink)?;
+            self.direct.held(start.elapsed(), Duration::from_secs(1) / self.fps);
+            return Ok(());
         }
         // Without a free surface the encoder is behind. It gets the last
         // picture again.
@@ -183,28 +189,33 @@ fn attempt(
     backend: Backend,
     target: &Target,
     settings: &Settings,
-    stretch: bool,
+    config: &Config,
     film: &[ID3D11Texture2D],
     clock: &Clock,
 ) -> Result<Speed, Error> {
     let encoder = backend.open(&target.device, settings)?;
     let screen = (target.monitor.width, target.monitor.height);
-    let direct = encoder.reads_desktop() && screen == (settings.width, settings.height);
+    // A recording that repeats every picture needs all of them converted.
+    let reads_film = encoder.reads_desktop()
+        && screen == (settings.width, settings.height)
+        && target.is_upright()
+        && config.capture.skip_static;
     let processor = Processor::new(
         &target.device,
         &target.context,
         screen,
         0,
         (settings.width, settings.height),
-        stretch,
+        config.video.stretch,
         encoder.surfaces(),
     )?;
     let mut recording = Recording {
         encoder,
         processor,
         film,
+        direct: Direct::default(),
         // Not at full speed, because it has to wait for every picture.
-        direct: false,
+        reads_film: false,
         fps: settings.fps,
         frames: 0,
         surface: 0,
@@ -226,7 +237,7 @@ fn attempt(
         }
     }
 
-    recording.direct = direct;
+    recording.reads_film = reads_film;
     let (first, (count, bytes)) = (recording.frames, recording.written[0]);
     let mut walked = Ok(());
     let spent = clock.time(|| walked = recording.walk(WALK));
