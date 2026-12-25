@@ -7,7 +7,7 @@ use std::{
     time::Instant,
 };
 
-use latch_core::ring::PageBuf;
+use latch_core::ring::{FILE_PREFIX, PageBuf};
 use windows::{
     Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_TEMPORARY, FILE_FLAG_DELETE_ON_CLOSE,
@@ -47,7 +47,19 @@ pub fn measure(folder: &Path) -> Option<Disk> {
     }
     let seconds = start.elapsed().as_secs_f32();
     let written = BLOCKS as f32 * block.len() as f32 / 1e6;
-    Some(Disk { write: written / seconds, free_mb: free_space(folder)? >> 20 })
+    Some(Disk { write: written / seconds, free_mb: (free_space(folder)? + replay(folder)) >> 20 })
+}
+
+/// Bytes that a running Latch takes for its replay. A new recording starts with
+/// a new file, so they are free for it.
+fn replay(folder: &Path) -> u64 {
+    let files = std::fs::read_dir(folder).into_iter().flatten().flatten();
+    files
+        .filter(|file| file.file_name().to_string_lossy().starts_with(FILE_PREFIX))
+        // The size in the folder is an old one while the file is open.
+        .filter_map(|file| std::fs::metadata(file.path()).ok())
+        .map(|file| file.len())
+        .sum()
 }
 
 fn free_space(folder: &Path) -> Option<u64> {
@@ -56,4 +68,24 @@ fn free_space(folder: &Path) -> Option<u64> {
     // SAFETY: the path is terminated and the out pointer is valid.
     unsafe { GetDiskFreeSpaceExW(PCWSTR(path.as_ptr()), Some(&mut free), None, None).ok()? };
     Some(free)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_running_replay_is_not_used_space() {
+        let folder = std::env::temp_dir().join(format!("latch-disk-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("clip.mp4"), [1; 300]).unwrap();
+        assert_eq!(replay(&folder), 0);
+        // Still open, like that of a recording.
+        let mut file = std::fs::File::create(folder.join(format!("{FILE_PREFIX}1.tmp"))).unwrap();
+        file.write_all(&[1; 5000]).unwrap();
+        assert_eq!(replay(&folder), 5000);
+        drop(file);
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert_eq!(replay(&folder), 0);
+    }
 }

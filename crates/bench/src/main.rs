@@ -68,7 +68,7 @@ fn print(report: &Report, config: &Config) {
         }
     }
     if let Some(disk) = disk {
-        println!("disk: {:.0} MB/s, {} MB free", disk.write, disk.free_mb);
+        println!("disk: {:.0} MB/s, {} MB free for a replay", disk.write, disk.free_mb);
     }
     let Some(new) = advise(report, config) else { return println!("best: none keeps up") };
     println!(

@@ -12,7 +12,7 @@ use std::{
 };
 
 use crate::log;
-use latch_core::ring::{BLOCK_SIZE, BlockStore};
+use latch_core::ring::{BLOCK_SIZE, BlockStore, FILE_PREFIX};
 use windows::Win32::{
     Foundation::HANDLE,
     Storage::FileSystem::{
@@ -24,7 +24,6 @@ use windows::Win32::{
     },
 };
 
-const PREFIX: &str = ".latch-buffer-";
 /// Disk space is reserved in steps of this size. The file stays in large pieces
 /// although other programs write too, and the file system has less to log.
 const STEP: u64 = 256 << 20;
@@ -45,7 +44,7 @@ impl DiskStore {
     pub fn create(folder: &Path) -> io::Result<Self> {
         std::fs::create_dir_all(folder)?;
         remove_leftovers(folder);
-        let path = folder.join(format!("{PREFIX}{}.tmp", std::process::id()));
+        let path = folder.join(format!("{FILE_PREFIX}{}.tmp", std::process::id()));
         let share = (FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0;
         let writer = std::fs::OpenOptions::new()
             .read(true)
@@ -119,7 +118,7 @@ fn remove_leftovers(folder: &Path) {
     let Ok(entries) = std::fs::read_dir(folder) else { return };
     for entry in entries.flatten() {
         let name = entry.file_name();
-        if name.to_string_lossy().starts_with(PREFIX) {
+        if name.to_string_lossy().starts_with(FILE_PREFIX) {
             let _ = std::fs::remove_file(entry.path());
         }
     }

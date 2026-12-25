@@ -99,6 +99,9 @@ impl DerefMut for PageBuf {
     }
 }
 
+/// How the name of a file with blocks starts.
+pub const FILE_PREFIX: &str = ".latch-buffer-";
+
 /// Fixed-size slots on a disk.
 pub trait BlockStore: Send + Sync {
     /// Writes one whole block. `data` is page aligned and [`BLOCK_SIZE`] long.

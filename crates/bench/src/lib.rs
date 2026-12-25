@@ -51,6 +51,7 @@ pub struct Speed {
 pub struct Disk {
     /// Megabytes per second, written like the replay is written.
     pub write: f32,
+    /// Megabytes that a new replay can have.
     pub free_mb: u64,
 }
 

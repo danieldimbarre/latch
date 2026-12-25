@@ -252,7 +252,7 @@ fn finished(app: &mut App, ui: &mut Ui, state: &State, report: &Report) -> bool 
         });
         row(ui, "Disco do replay", |ui, at| {
             let words = report.disk.map_or("Não foi possível escrever na pasta".into(), |d| {
-                format!("Grava {:.0} MB/s, {} livres", d.write, size(d.free_mb as f64))
+                format!("Grava {:.0} MB/s, espaço para {}", d.write, size(d.free_mb as f64))
             });
             ui.painter().text(at, Align2::LEFT_CENTER, words, text(17.0), TEXT);
         });
