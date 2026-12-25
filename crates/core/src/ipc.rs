@@ -86,6 +86,11 @@ pub struct Status {
     pub paused: bool,
     pub error: Option<String>,
     pub encoder: String,
+    /// Whether the recording really has ten bits, because the GPU can refuse
+    /// them. Nothing until the first picture is encoded.
+    pub ten_bit: Option<bool>,
+    /// The same for the colour of every pixel.
+    pub full_colour: Option<bool>,
     pub buffered_seconds: u32,
     pub ram_mb: u32,
     pub disk_mb: u32,

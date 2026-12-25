@@ -602,6 +602,8 @@ impl App {
             error: status.error,
             taken: self.taken.clone(),
             encoder: status.encoder,
+            ten_bit: status.ten_bit,
+            full_colour: status.full_colour,
             buffered_seconds: status.seconds,
             ram_mb: status.ram_mb,
             disk_mb: status.disk_mb,

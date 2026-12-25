@@ -365,6 +365,10 @@ fn video(app: &mut App, ui: &mut Ui, state: &State) {
     let full_waits = of_video(|to, from| to.video.full_colour = from.video.full_colour);
     let skip_waits = of_video(|to, from| to.capture.skip_static = from.capture.skip_static);
 
+    // Known only for the settings in use.
+    let refused = |has: Option<bool>| has == Some(false) && used.video == app.draft.video;
+    let (eight, common) = (refused(state.status.ten_bit), refused(state.status.full_colour));
+
     let (capture, video) = (&mut app.draft.capture, &mut app.draft.video);
     let quality = match video.quality {
         Quality::Economy => "leve",
@@ -464,7 +468,9 @@ fn video(app: &mut App, ui: &mut Ui, state: &State) {
         });
         let known = unknown || state.full_colour;
         let full = known && video.codec == Codec::Hevc && video.encoder == EncoderPath::Auto;
-        let hint = if full {
+        let hint = if full && video.full_colour && common {
+            "A placa recusou com estas opções. Está gravando com a cor comum."
+        } else if full {
             "Letras e bordas coloridas como na tela. Pesa um pouco mais no jogo, e nem todo \
              programa abre."
         } else if known {
@@ -481,10 +487,19 @@ fn video(app: &mut App, ui: &mut Ui, state: &State) {
             }
         });
         let ten = video.codec != Codec::H264;
-        video.ten_bit &= ten;
-        let hint = if ten { "Degradês mais suaves." } else { "Não existe em H.264." };
+        let hint = if !ten {
+            "Não existe em H.264."
+        } else if video.ten_bit && eight {
+            "A placa recusou com estas opções. Está gravando em 8 bits."
+        } else {
+            "Tons um pouco mais fiéis, mas pesa mais no jogo do que subir a qualidade."
+        };
         ui.add_enabled_ui(ten, |ui| {
-            Row::new("Cor de 10 bits", hint).waits(ten_waits).toggle(ui, &mut video.ten_bit);
+            let mut on = video.ten_bit && ten;
+            Row::new("Cor de 10 bits", hint).waits(ten_waits).toggle(ui, &mut on);
+            if ten {
+                video.ten_bit = on;
+            }
         });
         let hint = "Gasta menos com a tela parada. Desligue se o seu editor não aceitar taxa de \
                     quadros variável.";

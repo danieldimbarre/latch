@@ -145,6 +145,8 @@ impl Shared {
 pub struct Status {
     pub error: Option<String>,
     pub encoder: String,
+    pub ten_bit: Option<bool>,
+    pub full_colour: Option<bool>,
     pub seconds: u32,
     pub ram_mb: u32,
     pub disk_mb: u32,
@@ -279,6 +281,8 @@ impl Recorder {
         Status {
             error: video.error.clone().or_else(|| self.shared.disk.lock().unwrap().clone()),
             encoder: video.encoder.clone(),
+            ten_bit: video.format.as_ref().map(|f| f.ten_bit),
+            full_colour: video.format.as_ref().map(|f| f.full_colour),
             seconds: (usage.ticks / TICKS_PER_SECOND) as u32,
             ram_mb: (usage.ram_bytes / MB) as u32,
             disk_mb: (usage.disk_bytes / MB) as u32,
