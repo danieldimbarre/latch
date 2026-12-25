@@ -14,7 +14,10 @@ $ErrorActionPreference = 'Stop'
 if (Get-Process latch, obs64 -ErrorAction SilentlyContinue) {
     throw 'Close Latch and OBS first. They use the same encoder and drive.'
 }
-New-Item -ItemType Directory -Force $Folder | Out-Null
+# New-Item refuses the root of a drive. A backslash at the end of any other
+# folder would reach the programs as a quote.
+if ($Folder -match '^[a-z]:\\?$') { $Folder = $Folder.Substring(0, 2) + '\' }
+else { $Folder = (New-Item -ItemType Directory -Force $Folder).FullName }
 $root = Split-Path $PSScriptRoot
 if (-not $Programs) {
     cargo build --release --manifest-path "$root\Cargo.toml" -p latch-bench --bins --examples
