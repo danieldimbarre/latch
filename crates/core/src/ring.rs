@@ -230,6 +230,9 @@ pub struct Limits {
 pub struct Usage {
     /// Seconds of video that a save would contain right now, in ticks.
     pub ticks: i64,
+    /// Length of everything that is held. A save may need the sound of a few
+    /// seconds more.
+    pub held: i64,
     pub bytes: u64,
     pub ram_bytes: u64,
     pub disk_bytes: u64,
@@ -436,8 +439,10 @@ impl Ring {
         let ram = self.ram_bytes();
         let window = self.limits.seconds as i64 * TICKS_PER_SECOND;
         let start = self.gops.front().map_or(self.last_dts, |g| g.start);
+        let held = (self.last_dts - start).max(0);
         Usage {
-            ticks: (self.last_dts - start).clamp(0, window),
+            ticks: held.min(window),
+            held,
             bytes: self.gops.front().map_or(0, |g| self.head() - g.base),
             ram_bytes: ram + BLOCK_SIZE as u64,
             disk_bytes: self.blocks.len() as u64 * BLOCK_SIZE as u64 - ram,

@@ -300,9 +300,12 @@ fn cost(app: &mut App, ui: &mut Ui, state: &State) {
         && status.bitrate_kbps > 0
         && (&used.capture, &used.video) == (&app.draft.capture, &app.draft.video);
     let per_second = status.bitrate_kbps as f64 * 1000.0 / 8.0 / (1024.0 * 1024.0);
-    let total = per_second * buffer.seconds as f64;
+    // The buffer keeps up to this many seconds more than the replay.
+    let extra = 8.0;
+    let total = per_second * (buffer.seconds as f64 + extra);
     if known && total > buffer.max_mb as f64 {
-        let fits = length::name(((buffer.max_mb as f64 / per_second) as u32 / 60).max(1) * 60);
+        let minutes = (buffer.max_mb as f64 / per_second - extra) as u32 / 60;
+        let fits = length::name(minutes.max(1) * 60);
         let limit = size(buffer.max_mb as f64);
         let words = format!("No limite de {limit} cabem cerca de {fits}.");
         let rect = note(ui, WARN, &words);
@@ -320,7 +323,7 @@ fn cost(app: &mut App, ui: &mut Ui, state: &State) {
         BufferMode::Disk => " no SSD".into(),
         BufferMode::Hybrid if total <= buffer.ram_mb as f64 => " na memória".into(),
         BufferMode::Hybrid => {
-            format!(": {} na memória e o resto no SSD", size(buffer.ram_mb as f64))
+            format!(": até {} na memória e o resto no SSD", size(buffer.ram_mb as f64))
         }
     };
     // A still desktop says nothing about a game.

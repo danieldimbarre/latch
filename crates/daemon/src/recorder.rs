@@ -275,19 +275,15 @@ impl Recorder {
     pub fn status(&self) -> Status {
         let usage = self.shared.ring.lock().unwrap().usage();
         let video = self.shared.video.lock().unwrap();
-        let seconds = usage.ticks as f64 / TICKS_PER_SECOND as f64;
+        let held = usage.held as f64 / TICKS_PER_SECOND as f64;
         Status {
             error: video.error.clone().or_else(|| self.shared.disk.lock().unwrap().clone()),
             encoder: video.encoder.clone(),
-            seconds: seconds as u32,
+            seconds: (usage.ticks / TICKS_PER_SECOND) as u32,
             ram_mb: (usage.ram_bytes / MB) as u32,
             disk_mb: (usage.disk_bytes / MB) as u32,
             written_mb: (usage.spilled_bytes / MB) as u32,
-            bitrate_kbps: if seconds > 1.0 {
-                (usage.bytes as f64 / 125.0 / seconds) as u32
-            } else {
-                0
-            },
+            bitrate_kbps: if held > 1.0 { (usage.bytes as f64 / 125.0 / held) as u32 } else { 0 },
             levels: self.audio.as_ref().map(Engine::levels).unwrap_or_default(),
         }
     }
