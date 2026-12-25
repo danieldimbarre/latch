@@ -73,5 +73,14 @@
       <Custom Action="LaunchAfterCancel" OnExit="cancel"
               Condition="($(Replaces)) AND UILevel &gt; 2" />
     </InstallExecuteSequence>
+
+    <?ifdef Broken?>
+    <!-- Only for the test: fails when all new files are in place. -->
+    <CustomAction Id="Fail" Directory="INSTALLFOLDER" Execute="deferred"
+                  ExeCommand="cmd.exe /c exit 1" />
+    <InstallExecuteSequence>
+      <Custom Action="Fail" Before="InstallFinalize" />
+    </InstallExecuteSequence>
+    <?endif?>
   </Package>
 </Wix>

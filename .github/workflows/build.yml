@@ -66,10 +66,11 @@ jobs:
         run: |
           wix build installer/latch.wxs -arch x64 -d Version=$env:VERSION -d Bin=target/release -o latch-$env:VERSION-x64.msi
           wix build installer/latch.wxs -arch x64 -d Version=250.0.0 -d Bin=target/release -o target/newer.msi
+          wix build installer/latch.wxs -arch x64 -d Version=250.0.0 -d Bin=target/release -d Broken=yes -o target/broken.msi
       - name: Install and remove it
         env:
           VERSION: ${{ steps.version.outputs.version }}
-        run: installer/test.ps1 -Msi latch-$env:VERSION-x64.msi -Newer target/newer.msi
+        run: installer/test.ps1 -Msi latch-$env:VERSION-x64.msi -Newer target/newer.msi -Broken target/broken.msi
       - uses: actions/upload-artifact@v7
         with:
           name: installer

@@ -1,12 +1,15 @@
 # Installs the package without a window, tries an update that fails, updates it
 # while Latch runs, and removes it. `$Newer` is the same package with a higher
-# version. Refuses to touch a Latch that is installed already.
+# version, and `$Broken` is that one built with `-d Broken=yes`. Refuses to touch
+# a Latch that is installed already.
 param(
     [Parameter(Mandatory)][string]$Msi,
     [Parameter(Mandatory)][string]$Newer,
+    [Parameter(Mandatory)][string]$Broken,
     [string]$Folder = "$env:TEMP\latch-installer-test"
 )
 $ErrorActionPreference = 'Stop'
+$log = "$env:TEMP\latch-installer-test.log"
 
 # The versions of Latch that Windows knows.
 function Get-Installed {
@@ -18,7 +21,6 @@ function Get-Installed {
     }
 }
 function Invoke-Installer([string[]]$Arguments, [int]$Expected = 0) {
-    $log = "$env:TEMP\latch-installer-test.log"
     $process = Start-Process msiexec -ArgumentList ($Arguments + '/qn', '/norestart', '/l*v', "`"$log`"") -Wait -PassThru
     if ($process.ExitCode -ne $Expected) {
         Get-Content $log -Tail 60
@@ -30,27 +32,9 @@ function Assert-Programs([string]$When) {
         if (-not (Test-Path "$Folder\$program")) { throw "$program is missing $When" }
     }
 }
-# Makes a copy of a package that fails when all new files are in place.
-function New-Broken([string]$From, [string]$To) {
-    Copy-Item $From $To -Force
-    $windows = New-Object -ComObject WindowsInstaller.Installer
-    $database = $windows.OpenDatabase($To, 1)
-    # 1058 runs a program during the installation and checks how it ends.
-    foreach ($row in
-        'INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES (''Fail'', 1058, ''INSTALLFOLDER'', ''cmd.exe /c exit 1'')',
-        'INSERT INTO `InstallExecuteSequence` (`Action`, `Sequence`) VALUES (''Fail'', 6599)') {
-        $view = $database.OpenView($row)
-        $null = $view.Execute()
-        $null = $view.Close()
-        $null = [Runtime.InteropServices.Marshal]::ReleaseComObject($view)
-    }
-    $null = $database.Commit()
-    # Windows cannot install a file that is still open.
-    $null = [Runtime.InteropServices.Marshal]::ReleaseComObject($database)
-}
 
 if (Get-Installed) { throw 'Latch is installed on this PC. Remove it first.' }
-$Msi, $Newer = (Resolve-Path $Msi).Path, (Resolve-Path $Newer).Path
+$Msi, $Newer, $Broken = ($Msi, $Newer, $Broken | Resolve-Path).Path
 $programs = 'latch.exe', 'latch-settings.exe', 'latch-bench.exe'
 
 Invoke-Installer '/i', "`"$Msi`"", "INSTALLFOLDER=`"$Folder`""
@@ -59,10 +43,8 @@ $first = @(Get-Installed)
 if ($first.Count -ne 1) { throw "Windows lists these versions: $first" }
 
 # An update that fails must leave the old version as it was.
-$broken = "$env:TEMP\latch-installer-test.msi"
-New-Broken $Newer $broken
-Invoke-Installer '/i', "`"$broken`"", "INSTALLFOLDER=`"$Folder`"" -Expected 1603
-Remove-Item $broken
+Invoke-Installer '/i', "`"$Broken`"", "INSTALLFOLDER=`"$Folder`"" -Expected 1603
+if (-not (Select-String '1722 2: Fail' $log -Quiet)) { throw 'The update failed before its end' }
 Assert-Programs 'after an update that failed'
 if ("$(Get-Installed)" -ne "$first") { throw "After an update that failed, Windows lists: $(Get-Installed)" }
 "$first is still there after an update that failed"
