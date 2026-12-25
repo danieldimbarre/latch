@@ -899,7 +899,10 @@ impl<'a> VideoThread<'a> {
     /// showed `pictures`. Changes the moment at which they are taken if too many
     /// got lost.
     fn count(&mut self, gap: i64, pictures: u32) {
-        let missed = if gap == i64::MAX { 0 } else { self.ticker.frames(gap) - 1 };
+        // What got lost while the encoder held a picture says nothing about the
+        // moment.
+        let late = self.direct.was_late();
+        let missed = if late || gap == i64::MAX { 0 } else { self.ticker.frames(gap) - 1 };
         let lost = missed.clamp(0, pictures.saturating_sub(1) as i64);
         if let Some(moment) = self.moments.judge(lost as u32) {
             let offset = self.ticker.ticks(1) * moment as i64 / Moments::COUNT as i64;

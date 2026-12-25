@@ -14,6 +14,8 @@ pub struct Direct {
     flow: u32,
     /// Grows with every picture that took long, and shrinks with the others.
     slow: u32,
+    /// Whether the last one took long.
+    late: bool,
     /// Pictures until it is tried again.
     rest: u32,
     /// All pictures, and those that were read from Windows.
@@ -44,12 +46,19 @@ impl Direct {
     /// many.
     pub fn held(&mut self, time: Duration, frame: Duration) -> bool {
         self.pictures.1 += 1;
-        self.slow = if time > frame * 3 / 4 { self.slow + 1 } else { self.slow.saturating_sub(1) };
+        self.late = time > frame * 3 / 4;
+        self.slow = if self.late { self.slow + 1 } else { self.slow.saturating_sub(1) };
         let too_slow = self.slow >= Self::TOO_SLOW;
         if too_slow {
             (self.slow, self.rest) = (0, Self::REST);
         }
         too_slow
+    }
+
+    /// Whether the picture before was held for so long that Windows could not
+    /// deliver the next ones. Asked once per picture.
+    pub fn was_late(&mut self) -> bool {
+        std::mem::take(&mut self.late)
     }
 
     /// The flow is over, however soon the next picture comes.
@@ -91,8 +100,10 @@ mod tests {
         flow(&mut direct, 100);
         // Now and then a slow one does no harm.
         assert!(!(0..3000).any(|n| direct.held(frame * if n % 3 == 0 { 2 } else { 1 } / 2, frame)));
+        assert!(!direct.was_late());
         let needed = (1..).find(|_| direct.held(frame, frame)).unwrap();
         assert!((Direct::TOO_SLOW - 1..=Direct::TOO_SLOW).contains(&needed));
+        assert!(direct.was_late() && !direct.was_late());
         assert_eq!(flow(&mut direct, Direct::REST - 1), 0);
         assert!(flow(&mut direct, 100) > 90, "it is tried again later");
     }
