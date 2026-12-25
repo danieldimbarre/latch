@@ -9,7 +9,8 @@ use windows::{
             Direct3D11::*,
             Dxgi::Common::{
                 DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
-                DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709, DXGI_RATIONAL,
+                DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709, DXGI_FORMAT_B8G8R8A8_UNORM,
+                DXGI_RATIONAL,
             },
         },
     },
@@ -121,10 +122,14 @@ impl Processor {
                 // Drivers may otherwise sharpen or denoise the picture.
                 context.VideoProcessorSetStreamAutoProcessingMode(&processor, stream, false);
             }
-            context.VideoProcessorSetOutputColorSpace1(
-                &processor,
-                DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
-            );
+            // An encoder that takes BGRA converts the colours itself.
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            surfaces[0].GetDesc(&mut desc);
+            let colours = match desc.Format {
+                DXGI_FORMAT_B8G8R8A8_UNORM => DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+                _ => DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+            };
+            context.VideoProcessorSetOutputColorSpace1(&processor, colours);
             context.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&area));
             // Drivers ignore what they do not know, so this may stay sideways.
             let known = D3D11_VIDEO_PROCESSOR_FEATURE_CAPS_ROTATION.0 as u32;
@@ -318,6 +323,12 @@ pub(crate) mod tests {
     pub(crate) const TARGET: i32 = D3D11_BIND_RENDER_TARGET.0;
     pub(crate) const ENCODER: i32 = TARGET | D3D11_BIND_VIDEO_ENCODER.0;
 
+    /// What the surfaces of an encoder are for. Not for BGRA, which the driver
+    /// does not count among the formats of videos.
+    fn bind(format: DXGI_FORMAT) -> i32 {
+        if format == BGRA { TARGET } else { ENCODER }
+    }
+
     /// Reads the brightness and the two colour values of a pixel, in the eight
     /// or ten bits of the texture. For BGRA it is red, green and blue.
     pub(crate) fn pixel(
@@ -372,7 +383,7 @@ pub(crate) mod tests {
     ) -> Result<ID3D11Texture2D> {
         let (device, context, size) = (&target.device, &target.context, (640, 360));
         let picture = texture(device, size, BGRA, TARGET, Some(picture))?;
-        let output = texture(device, size, format, ENCODER, None)?;
+        let output = texture(device, size, format, bind(format), None)?;
         let surfaces = std::slice::from_ref(&output);
         let processor = Processor::new(device, context, size, 0, size, false, surfaces)?;
         processor.convert(processor.input(&picture)?, None, 0)?;
@@ -381,7 +392,7 @@ pub(crate) mod tests {
 
     /// With eight bits, video has fewer steps from black to white than the
     /// screen, so some neighbouring shades become the same one. Ten bits keep all
-    /// of them.
+    /// of them, and so does the format of the screen itself.
     #[test]
     #[ignore = "needs a GPU"]
     fn ten_bits_keep_every_shade() {
@@ -393,6 +404,7 @@ pub(crate) mod tests {
             (DXGI_FORMAT_P010, 256, 64, 940),
             (DXGI_FORMAT_AYUV, 220, 16, 235),
             (DXGI_FORMAT_Y410, 256, 64, 940),
+            (BGRA, 256, 0, 255),
         ] {
             let output = match converted(&target, &greys, format) {
                 Ok(output) => output,
@@ -437,6 +449,28 @@ pub(crate) mod tests {
                 let value = pixel(&target, &output, x, 180);
                 assert!(near(value, wanted.map(|v| v * scale)), "{format:?}, {x}: {value:?}");
             }
+        }
+    }
+
+    /// Some encoders want surfaces that are a few rows taller than the picture.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_taller_surface_does_not_stretch_the_picture() {
+        let target = crate::Target::open("").unwrap();
+        let (device, context, size) = (&target.device, &target.context, (640, 354));
+        // Only the last row is white.
+        let picture: Vec<u32> = (0..640 * 354)
+            .map(|i| if i / 640 == 353 { 0xffff_ffff } else { 0xff00_0000 })
+            .collect();
+        let picture = texture(device, size, BGRA, TARGET, Some(&picture)).unwrap();
+        for format in [DXGI_FORMAT_NV12, DXGI_FORMAT_AYUV, BGRA] {
+            let output = texture(device, (640, 360), format, bind(format), None).unwrap();
+            let surfaces = std::slice::from_ref(&output);
+            let processor =
+                Processor::new(device, context, size, 0, size, false, surfaces).unwrap();
+            processor.convert(processor.input(&picture).unwrap(), None, 0).unwrap();
+            let rows = [352, 353].map(|y| luma(&target, &output, 320, y));
+            assert!(rows[0] <= 17 && rows[1] >= 234, "{format:?}: {rows:?}");
         }
     }
 
