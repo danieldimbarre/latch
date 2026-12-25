@@ -216,12 +216,15 @@ impl MfEncoder {
         // Two properties hold one quantiser for each kind of picture. The first
         // has one more for everything else, and some drivers only read that.
         let (i, p, b) = (quantiser, quantiser, raised);
-        let [all, kinds] = [
+        let properties = [
             (&CODECAPI_AVEncVideoEncodeQP, vec![quantiser, i, p, b]),
             (&CODECAPI_AVEncVideoEncodeFrameTypeQP, vec![i, p, b]),
-        ]
-        .map(|(id, values)| {
-            let steps = api.as_ref().and_then(|api| highest_quantiser(api, id)).unwrap_or(scale);
+        ];
+        // Some drivers divide the 255 steps of AV1 by four. They may tell that
+        // for one property only, but it is true for both.
+        let steps = properties.iter().find_map(|(id, _)| highest_quantiser(api.as_ref()?, id));
+        let steps = steps.unwrap_or(scale);
+        let [all, kinds] = properties.map(|(id, values)| {
             let step = |q: u64| (q.min(scale) * steps + scale / 2) / scale;
             let packed = values.into_iter().rev().fold(0, |packed, q| packed << 16 | step(q));
             tune(id, VARIANT::from(packed))
