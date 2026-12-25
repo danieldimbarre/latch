@@ -27,6 +27,11 @@ const BLOCK: usize = 64;
 /// Mean squared error of a block that is still right. The coarsest quality stays
 /// at half of it, and a block of the frame before is far above.
 const LIMIT: f64 = 60.0;
+/// Change of the mean brightness or colour of a block that is still right. What
+/// encoding changes evens out to less than two. A driver that takes the colours of
+/// the screen for others changes some blocks by more than four, and most of these
+/// mistakes stay below [`LIMIT`].
+const SHIFT: f64 = 2.5;
 
 /// Brightness and both colours, in the limited range of videos.
 type Pixel = [u8; 3];
@@ -181,24 +186,46 @@ impl Decoded<'_> {
     }
 }
 
-/// The mean squared error of the worst block of a frame.
-fn worst(film: &Film, n: usize, row: impl Fn(usize) -> Vec<Pixel>) -> f64 {
+/// What is wrong with a block, added up over its pixels.
+#[derive(Clone, Default)]
+struct Errors {
+    pixels: u32,
+    squares: u32,
+    /// With their signs, for the brightness and both colours.
+    changes: [i32; 3],
+}
+
+/// The mean squared error of the worst block of a frame, and the largest change of
+/// a mean.
+fn worst(film: &Film, n: usize, row: impl Fn(usize) -> Vec<Pixel>) -> (f64, f64) {
     // What is left at the edges belongs to the last blocks. Alone it would look
     // bad, because encoders fill it up with whatever lies behind the picture.
     let (columns, rows) = (film.width / BLOCK, film.height / BLOCK);
-    let mut errors = vec![(0u32, 0u32); columns * rows];
+    let mut blocks = vec![Errors::default(); columns * rows];
     for y in 0..film.height {
         let first = (y / BLOCK).min(rows - 1) * columns;
         let row = row(y);
         let pieces = row.chunks(BLOCK).zip(film.row(n, y).chunks(BLOCK));
         for (i, (a, b)) in pieces.enumerate() {
-            let (sum, count) = &mut errors[first + i.min(columns - 1)];
-            let pairs = a.as_flattened().iter().zip(b.as_flattened());
-            *sum += pairs.map(|(a, b)| (a.abs_diff(*b) as u32).pow(2)).sum::<u32>();
-            *count += a.len() as u32 * 3;
+            let block = &mut blocks[first + i.min(columns - 1)];
+            block.pixels += a.len() as u32;
+            for (a, b) in a.iter().zip(b) {
+                for ((sum, a), b) in block.changes.iter_mut().zip(a).zip(b) {
+                    let change = *a as i32 - *b as i32;
+                    *sum += change;
+                    block.squares += (change * change) as u32;
+                }
+            }
         }
     }
-    errors.iter().map(|e| e.0 as f64 / e.1 as f64).fold(0.0, f64::max)
+    blocks.iter().fold((0.0, 0.0), |(square, shift), block| {
+        let pixels = block.pixels as f64;
+        let change = block.changes.iter().map(|sum| sum.abs()).max().unwrap_or(0);
+        (
+            f64::max(square, block.squares as f64 / pixels / 3.0),
+            f64::max(shift, change as f64 / pixels),
+        )
+    })
 }
 
 /// Decodes a stream with oneVPL and passes every frame on, in the order in which
@@ -316,10 +343,11 @@ pub fn check(backend: Backend, device: &ID3D11Device, settings: &Settings) -> Re
     };
     let film = Film::new(settings.width as usize, settings.height as usize);
     let mut stream = encode(backend, device, settings, &film)?;
-    let (mut frames, mut error) = (0, 0f64);
+    let (mut frames, mut error, mut shift) = (0, 0f64, 0f64);
     decode(codec, &mut stream, &mut |frame| {
         if frames < FRAMES {
-            error = error.max(worst(&film, frames, |y| frame.row(y, film.width)));
+            let (square, change) = worst(&film, frames, |y| frame.row(y, film.width));
+            (error, shift) = (error.max(square), shift.max(change));
         }
         frames += 1;
     })?;
@@ -328,6 +356,9 @@ pub fn check(backend: Backend, device: &ID3D11Device, settings: &Settings) -> Re
     }
     if error > LIMIT {
         return Err(wrong(format!("a block is {error:.0} off")));
+    }
+    if shift > SHIFT {
+        return Err(wrong(format!("the colours of a block are {shift:.1} off")));
     }
     Ok(error)
 }
@@ -340,8 +371,8 @@ mod tests {
     fn the_wrong_frame_does_not_pass() {
         let film = Film::new(1100, 720);
         for n in 1..FRAMES {
-            assert_eq!(worst(&film, n, |y| film.row(n, y).to_vec()), 0.0);
-            assert!(worst(&film, n, |y| film.row(n - 1, y).to_vec()) > 5.0 * LIMIT);
+            assert_eq!(worst(&film, n, |y| film.row(n, y).to_vec()), (0.0, 0.0));
+            assert!(worst(&film, n, |y| film.row(n - 1, y).to_vec()).0 > 5.0 * LIMIT);
         }
     }
 
@@ -351,7 +382,33 @@ mod tests {
         for format in [DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_FORMAT_AYUV, DXGI_FORMAT_Y410] {
             let (data, pitch) = film.frame(5, format);
             let frame = Decoded { data: &data, pitch, rows: film.height, format };
-            assert_eq!(worst(&film, 5, |y| frame.row(y, film.width)), 0.0, "{format:?}");
+            assert_eq!(worst(&film, 5, |y| frame.row(y, film.width)), (0.0, 0.0), "{format:?}");
         }
+    }
+
+    /// A driver that converts the colours of the screen in another way.
+    #[test]
+    fn the_wrong_colours_do_not_pass() {
+        let film = Film::new(1100, 720);
+        let (data, pitch) = film.frame(5, DXGI_FORMAT_B8G8R8A8_UNORM);
+        let shift = |red: f32, blue: f32, full: bool| {
+            let (black, luma, colour) =
+                if full { (0.0, 255.0, 255.0) } else { (16.0, 219.0, 224.0) };
+            let convert = |&[b, g, r, _]: &[u8; 4]| {
+                let [b, g, r] = [b, g, r].map(|v| v as f32 / 255.0);
+                let y = red * r + (1.0 - red - blue) * g + blue * b;
+                let (u, v) = ((b - y) / (1.0 - blue) / 2.0, (r - y) / (1.0 - red) / 2.0);
+                [black + luma * y, 128.0 + colour * u, 128.0 + colour * v].map(|v| v.round() as u8)
+            };
+            let row =
+                |y: usize| data[y * pitch..][..pitch].as_chunks().0.iter().map(convert).collect();
+            worst(&film, 5, row).1
+        };
+        // BT.709 with the range of videos is right. BT.601 and the range of screens
+        // are not.
+        assert!(shift(0.2126, 0.0722, false) < 0.1);
+        assert!(shift(0.2126, 0.0722, true) > 1.5 * SHIFT);
+        assert!(shift(0.299, 0.114, false) > 1.5 * SHIFT);
+        assert!(shift(0.299, 0.114, true) > 3.0 * SHIFT);
     }
 }
