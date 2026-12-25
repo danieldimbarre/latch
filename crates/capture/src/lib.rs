@@ -35,7 +35,7 @@ use windows::{
     core::PCWSTR,
 };
 
-pub use duplication::Duplication;
+pub use duplication::{Duplication, Picture};
 pub use processor::Processor;
 
 #[derive(Debug)]
@@ -90,17 +90,6 @@ impl From<windows::core::Error> for Error {
             _ => Self::Windows(e),
         }
     }
-}
-
-/// What a capture tick produced.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Grab {
-    /// The surface was filled with a new picture. `pictures` counts those that
-    /// appeared on the screen since the last one, and is zero if only the
-    /// cursor changed.
-    New { pictures: u32 },
-    /// There is no new picture. The surface was not touched.
-    Unchanged,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -4,7 +4,7 @@
 
 use std::time::{Duration, Instant};
 
-use latch_capture::{Duplication, Grab, Target, monitors};
+use latch_capture::{Duplication, Target, monitors};
 use latch_core::{
     media::{Packet, TICKS_PER_SECOND, VideoCodec},
     ring::{Limits, Ring},
@@ -43,7 +43,8 @@ fn desktop_ends_up_in_a_clip() {
         let due = Duration::from_secs(n) / 60;
         std::thread::sleep(due.saturating_sub(start.elapsed()));
         let surface = encoder.free_surface().expect("the pool is too small");
-        if capture.grab(surface, Duration::ZERO).unwrap() != Grab::Unchanged {
+        if let Some(picture) = capture.next(Duration::ZERO).unwrap() {
+            picture.convert(surface).unwrap();
             last = Some(surface);
             new += 1;
         }

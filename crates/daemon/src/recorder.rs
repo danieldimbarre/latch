@@ -13,7 +13,7 @@ use std::{
 };
 
 use latch_audio::{BLOCK, Engine, counter};
-use latch_capture::{Duplication, Grab, Target};
+use latch_capture::{Duplication, Target};
 use latch_core::{
     config::{BufferMode, Config, EncoderPath},
     media::{AudioFormat, Epoch, Packet, TICKS_PER_AUDIO_SAMPLE, TICKS_PER_SECOND, VideoFormat},
@@ -744,11 +744,15 @@ impl<'a> VideoThread<'a> {
             // taken then, so that it can catch up.
             if let (Some(source), Some(surface)) = (&mut capture, encoder.free_surface()) {
                 let mut pictures = 0;
-                match source.grab(surface, patience) {
-                    Ok(Grab::New { pictures: shown }) => {
+                let picture = source.next(patience).and_then(|picture| {
+                    let filled = picture.map(|p| p.convert(surface).map(|()| p.count));
+                    filled.transpose()
+                });
+                match picture {
+                    Ok(Some(shown)) => {
                         (last, new, pictures) = (Some(surface), true, shown);
                     }
-                    Ok(Grab::Unchanged) => {}
+                    Ok(None) => {}
                     Err(latch_capture::Error::DeviceLost) => return Err("a GPU reiniciou".into()),
                     Err(_) => (capture, lost) = (None, Instant::now()),
                 }
