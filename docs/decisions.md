@@ -20,6 +20,7 @@ Almost all processor time of a recording goes to the video driver and to Windows
 - **The capture moves to another moment when Windows holds pictures back.** With a full card this avoids most of the lost frames and costs the game nothing.
 - **Latch sleeps until the screen changes and skips equal frames.** This saves a third of the cycles on the desktop and nothing in a game.
 - **Size, colour and cursor in one step of the video engine.** The 3D queue stays free.
+- **To record only games, Latch looks at the active window every three seconds.** One look takes next to no time, and it also finds a window that grows or moves to the recorded monitor. The event for another active window misses both.
 - **A narrow game can be stretched.** The video processor does it on the way, and the clip fills the screen in every player. The file is about twice as large as one in the size of the game.
 
 ### Encoding

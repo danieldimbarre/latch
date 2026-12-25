@@ -1,5 +1,6 @@
 //! The main thread: a hidden window that receives hotkeys, tray clicks and
-//! system events, and decides when to record. It sleeps until one arrives.
+//! system events, and decides when to record. It sleeps until one arrives. If only
+//! games are recorded, it also looks for one every few seconds.
 
 use std::{
     cell::{Cell, RefCell},
@@ -7,6 +8,7 @@ use std::{
     path::{Path, PathBuf},
     process::Child,
     sync::mpsc,
+    time::{Duration, Instant},
 };
 
 use latch_core::{
@@ -27,7 +29,6 @@ use windows::{
             Threading::GetCurrentThreadId,
         },
         UI::{
-            Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent},
             Input::KeyboardAndMouse::{
                 HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey,
             },
@@ -59,12 +60,13 @@ pub const SETTINGS_TITLE: PCWSTR = w!("Configurações do Latch");
 /// Seconds of the short replay.
 const SHORT: u32 = 30;
 /// Leaving a game for less than this does not stop the recording.
-const LEAVE_MS: u32 = 120_000;
-/// A game may take a while to cover the screen after it got the focus.
+const LEAVE: Duration = Duration::from_secs(120);
+/// Time between two looks for a game. A window can become one at any time: when it
+/// is chosen, grows, or moves to another monitor.
 const LOOK_MS: u32 = 3_000;
 
-const LEAVE: usize = 1;
-const LOOK: usize = 2;
+/// The only timer.
+const LOOK: usize = 1;
 
 enum Event {
     Hotkey(usize),
@@ -74,8 +76,7 @@ enum Event {
     Locked(bool),
     Display(bool),
     Suspended(bool),
-    Foreground,
-    Timer(usize),
+    Look,
     Wake,
     Quit,
 }
@@ -92,8 +93,8 @@ thread_local! {
 
 fn emit(event: Event) {
     EVENTS.with_borrow_mut(|events| events.push_back(event));
-    // Power broadcasts and changes of the active window arrive inside
-    // `GetMessageW`, which only returns for a posted message.
+    // Power broadcasts arrive inside `GetMessageW`, which only returns for a
+    // posted message.
     // SAFETY: posts to the calling thread.
     let _ = unsafe {
         PostThreadMessageW(GetCurrentThreadId(), WM_NULL, WPARAM::default(), LPARAM::default())
@@ -114,7 +115,7 @@ unsafe extern "system" fn procedure(
             _ => {}
         },
         WAKE => emit(Event::Wake),
-        WM_TIMER => emit(Event::Timer(wparam.0)),
+        WM_TIMER => emit(Event::Look),
         WM_WTSSESSION_CHANGE => match wparam.0 as u32 {
             WTS_SESSION_LOCK | WTS_CONSOLE_DISCONNECT => emit(Event::Locked(true)),
             WTS_SESSION_UNLOCK | WTS_CONSOLE_CONNECT => emit(Event::Locked(false)),
@@ -142,18 +143,6 @@ unsafe extern "system" fn procedure(
         _ => return DefWindowProcW(window, message, wparam, lparam),
     }
     LRESULT(0)
-}
-
-unsafe extern "system" fn foreground_changed(
-    _: HWINEVENTHOOK,
-    _: u32,
-    _: HWND,
-    _: i32,
-    _: i32,
-    _: u32,
-    _: u32,
-) {
-    emit(Event::Foreground);
 }
 
 /// Wakes the main thread. Can be copied into other threads.
@@ -224,8 +213,8 @@ pub struct App {
     locked: bool,
     display_off: bool,
     suspended: bool,
-    fullscreen: bool,
-    hook: Option<HWINEVENTHOOK>,
+    /// When a game was last seen.
+    game: Option<Instant>,
     settings: Option<Child>,
     last_clip: Option<PathBuf>,
     /// Hotkeys that another program owns.
@@ -261,15 +250,13 @@ impl App {
             locked: false,
             display_off: false,
             suspended: false,
-            fullscreen: false,
-            hook: None,
+            game: None,
             settings: None,
             last_clip: None,
             taken: Vec::new(),
         };
         app.bind_hotkeys();
-        app.watch_foreground();
-        app.update();
+        app.watch();
         if first_run {
             let _ = app.config.store(&app.path);
             app.open_settings();
@@ -341,22 +328,7 @@ impl App {
                 self.suspended = suspended;
                 self.update();
             }
-            Event::Foreground => {
-                self.look();
-                // SAFETY: the window belongs to this thread.
-                unsafe { SetTimer(Some(self.window), LOOK, LOOK_MS, None) };
-            }
-            Event::Timer(id) => {
-                // SAFETY: as above. Both timers fire once.
-                let _ = unsafe { KillTimer(Some(self.window), id) };
-                match id {
-                    LOOK => self.look(),
-                    _ => {
-                        self.fullscreen = self.is_fullscreen();
-                        self.update();
-                    }
-                }
-            }
+            Event::Look => self.look(),
             Event::Wake => {
                 while let Ok(result) = self.saves.1.try_recv() {
                     self.saved(result);
@@ -398,8 +370,9 @@ impl App {
 
     /// Starts or stops the recorder to match the current situation.
     fn update(&mut self) {
+        let game = self.game.is_some_and(|seen| seen.elapsed() < LEAVE);
         let wanted = !(self.paused || self.locked || self.display_off || self.suspended)
-            && (self.config.behaviour.record == RecordWhen::Always || self.fullscreen);
+            && (self.config.behaviour.record == RecordWhen::Always || game);
         match (wanted, self.recorder.is_running()) {
             (true, false) => self.recorder.start(),
             (false, true) => self.recorder.stop(),
@@ -416,42 +389,25 @@ impl App {
         }
     }
 
-    /// Follows the active window, but only if recording depends on it.
-    fn watch_foreground(&mut self) {
-        let wanted = self.config.behaviour.record == RecordWhen::Fullscreen;
-        if wanted == self.hook.is_some() {
-            return;
-        }
-        // SAFETY: the callback is static and runs on this thread.
+    /// Looks for a game now, and again and again if recording depends on it.
+    fn watch(&mut self) {
+        // SAFETY: the window belongs to this thread.
         unsafe {
-            if let Some(hook) = self.hook.take() {
-                let _ = UnhookWinEvent(hook);
-                return;
+            if self.config.behaviour.record == RecordWhen::Fullscreen {
+                SetTimer(Some(self.window), LOOK, LOOK_MS, None);
+            } else {
+                let _ = KillTimer(Some(self.window), LOOK);
             }
-            let event = EVENT_SYSTEM_FOREGROUND;
-            let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
-            self.hook =
-                Some(SetWinEventHook(event, event, None, Some(foreground_changed), 0, 0, flags));
         }
-        self.fullscreen = self.is_fullscreen();
-    }
-
-    fn is_fullscreen(&self) -> bool {
-        foreground::is_fullscreen(&self.config.capture.monitor)
+        self.look();
     }
 
     fn look(&mut self) {
-        let now = self.is_fullscreen();
-        // SAFETY: the window belongs to this thread.
-        unsafe {
-            if now {
-                let _ = KillTimer(Some(self.window), LEAVE);
-                self.fullscreen = true;
-                self.update();
-            } else if self.fullscreen {
-                SetTimer(Some(self.window), LEAVE, LEAVE_MS, None);
-            }
+        // The lock screen covers the monitor too.
+        if !self.locked && foreground::is_fullscreen(&self.config.capture.monitor) {
+            self.game = Some(Instant::now());
         }
+        self.update();
     }
 
     fn bind_hotkeys(&mut self) {
@@ -602,8 +558,11 @@ impl App {
         if old.hotkeys != self.config.hotkeys {
             self.bind_hotkeys();
         }
-        self.watch_foreground();
-        self.update();
+        if old.capture.monitor != self.config.capture.monitor {
+            // The game was on the other one.
+            self.game = None;
+        }
+        self.watch();
         Ok(())
     }
 
