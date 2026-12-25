@@ -285,9 +285,10 @@ fn row(ui: &mut Ui, title: &str, rest: impl FnOnce(&mut Ui, eframe::egui::Pos2))
 /// How much slower a game gets, in words that do not claim more than was
 /// measured.
 fn loss(speed: &Speed) -> String {
-    match (speed.game * 100.0).round() as u32 {
-        0 => "menos de 1%".into(),
-        percent => format!("cerca de {percent}%"),
+    match speed.game.map(|loss| (loss * 1000.0).round() as u32) {
+        None => "não medida".into(),
+        Some(0) => "menos de 0,1%".into(),
+        Some(tenths) => format!("{},{}%", tenths / 10, tenths % 10),
     }
 }
 

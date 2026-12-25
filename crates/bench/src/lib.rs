@@ -37,9 +37,9 @@ pub struct Speed {
     pub cpu_us: f32,
     /// Share of the frames that were on time next to a game.
     pub kept: f32,
-    /// Share of its frame rate that a game loses. Nothing if it was not
-    /// measurable, which means very little.
-    pub game: f32,
+    /// Share of its frame rate that a game loses. Missing if the processor was too
+    /// busy to measure it.
+    pub game: Option<f32>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]

@@ -18,7 +18,7 @@ use windows::Win32::Graphics::{
 
 use crate::{
     Speed, Trial,
-    cycles::Clock,
+    cycles::{Clock, hurry},
     game::Game,
     picture::{FRAMES, Picture, order},
 };
@@ -31,9 +31,7 @@ const SPRINTS: usize = 6;
 const WALK: Duration = Duration::from_millis(600);
 /// Next to a game, so many times this long, with as much time without it.
 const VISIT: Duration = Duration::from_millis(130);
-const VISITS: usize = 12;
-/// Lowest and highest results that do not count. Other programs cause them.
-const OUTLIERS: usize = 3;
+const VISITS: usize = 8;
 
 type Error = latch_encode::Error;
 
@@ -41,6 +39,7 @@ pub fn run(
     config: &Config,
     tell: &mut dyn FnMut(f32, Codec, EncoderPath),
 ) -> Result<(Target, Vec<Trial>), String> {
+    hurry();
     let target = Target::open(&config.capture.monitor).map_err(|e| e.to_string())?;
     let size = config.video.clip_size((target.monitor.width, target.monitor.height));
     let film = Film::new(&target, size).map_err(|e| e.to_string())?;
@@ -188,32 +187,35 @@ fn attempt(
 
     // Taking turns, and turns in going first, cancels out what changes slowly.
     let game = Game::start(&target.device)?;
-    let mut lost = [0.0; VISITS];
-    let mut visited = Ok(());
+    let mut lost = Vec::new();
     let (first, repeated) = (recording.frames, recording.repeated);
-    for (visit, lost) in lost.iter_mut().enumerate() {
-        let alone = || game.speed(|| std::thread::sleep(VISIT));
-        let mut together = || game.speed(|| visited = recording.walk(VISIT));
+    for visit in 0..VISITS {
+        let mut visited = Ok(());
+        let alone = || game.pace(|| std::thread::sleep(VISIT));
+        let mut together = || game.pace(|| visited = recording.walk(VISIT));
         let (alone, together) = if visit % 2 == 0 {
             (alone(), together())
         } else {
             let together = together();
             (alone(), together)
         };
-        std::mem::replace(&mut visited, Ok(()))?;
-        *lost = 1.0 - together / alone.max(1.0);
+        visited?;
+        if let (Some(alone), Some(together)) = (alone, together) {
+            lost.push(1.0 - alone.as_secs_f64() / together.as_secs_f64());
+        }
     }
     drop(game);
     let shown = (recording.frames - first) as i64 - (recording.repeated - repeated) as i64;
     let due = VISIT.as_secs_f64() * VISITS as f64 * settings.fps as f64;
     recording.encoder.flush(&mut |_| {})?;
     lost.sort_by(f64::total_cmp);
-    let typical = &lost[OUTLIERS..VISITS - OUTLIERS];
-    let lost = typical.iter().sum::<f64>() / typical.len() as f64;
+    let typical = &lost[lost.len() / 4..lost.len() - lost.len() / 4];
+    let mean = || (typical.iter().sum::<f64>() / typical.len() as f64).max(0.0) as f32;
+    let game = (!typical.is_empty()).then(mean);
     Ok(Speed {
         fps: fps as f32,
         cpu_us: cpu_us as f32,
         kept: (shown as f64 / due).min(1.0) as f32,
-        game: lost.max(0.0) as f32,
+        game,
     })
 }

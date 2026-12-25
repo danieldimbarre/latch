@@ -8,7 +8,7 @@ use crate::{Report, Speed, Trial};
 /// uses the whole GPU slows it down as well.
 const RESERVE: f32 = 2.0;
 /// Smaller differences are noise.
-const NOISE: f32 = 0.025;
+const NOISE: f32 = 0.005;
 /// The share of frames that must be on time next to a game.
 const KEPT: f32 = 0.95;
 /// A disk must be this much faster than the replay, so that writing it leaves
@@ -30,14 +30,10 @@ fn best(report: &Report, fps: u32) -> Option<&Trial> {
         let kept = |s: &Speed| s.kept * report.fps as f32 >= fps as f32 * KEPT;
         t.speed().is_some_and(|s| s.fps >= fps as f32 * RESERVE && kept(s))
     };
-    let lightest = report
-        .trials
-        .iter()
-        .filter(fits)
-        .filter_map(|t| t.speed())
-        .map(|s| s.game)
-        .fold(f32::INFINITY, f32::min);
-    let light = |t: &&Trial| t.speed().is_some_and(|s| s.game <= lightest + NOISE);
+    // What was not measured only wins if nothing was.
+    let loss = |t: &&Trial| t.speed().and_then(|s| s.game).unwrap_or(f32::INFINITY);
+    let lightest = report.trials.iter().filter(fits).map(|t| loss(&t)).fold(f32::INFINITY, f32::min);
+    let light = |t: &&Trial| loss(t) <= lightest + NOISE;
     // The interface of the GPU vendor comes first: through Windows the same
     // quality takes more space. Then the better codec, for the same reason.
     // `Codec` lists them in that order.
@@ -122,7 +118,7 @@ mod tests {
     use crate::Disk;
 
     fn trial(codec: Codec, path: EncoderPath, fps: f32, kept: f32, game: f32) -> Trial {
-        Trial { codec, path, result: Ok(Speed { fps, cpu_us: 50.0, kept, game }) }
+        Trial { codec, path, result: Ok(Speed { fps, cpu_us: 50.0, kept, game: Some(game) }) }
     }
 
     fn report(trials: Vec<Trial>) -> Report {
@@ -142,9 +138,9 @@ mod tests {
     #[test]
     fn the_better_codec_wins_while_games_do_not_notice() {
         let report = report(vec![
-            trial(Codec::Av1, Windows, 300.0, 1.0, 0.004),
-            trial(Codec::Hevc, Auto, 500.0, 1.0, 0.002),
-            trial(Codec::Av1, Auto, 300.0, 1.0, 0.010),
+            trial(Codec::Av1, Windows, 300.0, 1.0, 0.009),
+            trial(Codec::Hevc, Auto, 500.0, 1.0, 0.008),
+            trial(Codec::Av1, Auto, 300.0, 1.0, 0.011),
         ]);
         let config = Config::default();
         let new = advise(&report, &config);
@@ -155,7 +151,7 @@ mod tests {
     #[test]
     fn a_codec_that_slows_games_down_loses() {
         let report = report(vec![
-            trial(Codec::Av1, Auto, 300.0, 1.0, 0.08),
+            trial(Codec::Av1, Auto, 300.0, 1.0, 0.02),
             trial(Codec::Hevc, Auto, 500.0, 1.0, 0.01),
         ]);
         assert_eq!(advise(&report, &Config::default()).video.codec, Codec::Hevc);
@@ -180,6 +176,20 @@ mod tests {
         assert_eq!((new.capture.fps, new.video.codec), (30, Codec::H264));
         assert_eq!(new.video.encoder, Windows);
         assert!(!new.video.ten_bit);
+    }
+
+    #[test]
+    fn a_missing_loss_is_not_a_small_one() {
+        let mut trials = vec![
+            trial(Codec::Av1, Auto, 300.0, 1.0, 0.01),
+            trial(Codec::Hevc, Auto, 300.0, 1.0, 0.03),
+        ];
+        let advised =
+            |trials: &[Trial]| advise(&report(trials.to_vec()), &Config::default()).video.codec;
+        trials[0].result.as_mut().unwrap().game = None;
+        assert_eq!(advised(&trials), Codec::Hevc);
+        trials[1].result.as_mut().unwrap().game = None;
+        assert_eq!(advised(&trials), Codec::Av1);
     }
 
     #[test]

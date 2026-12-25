@@ -30,16 +30,16 @@ fn main() {
 fn print(report: &Report, config: &Config) {
     let Report { gpu, width, height, fps, disk, ram_mb, .. } = report;
     println!("\n{gpu}, {width}x{height} at {fps} fps, {ram_mb} MB");
-    println!("codec  path       fps   µs/frame   on time   game");
+    println!("codec  path       fps   µs/frame   on time     game");
     for trial in &report.trials {
         let (codec, path) = (format!("{:?}", trial.codec), format!("{:?}", trial.path));
         match &trial.result {
             Ok(s) => println!(
-                "{codec:6} {path:8} {:5.0} {:10.0} {:8.1}% {:5.1}%",
+                "{codec:6} {path:8} {:5.0} {:10.0} {:8.1}% {:>8}",
                 s.fps,
                 s.cpu_us,
                 s.kept * 100.0,
-                -s.game * 100.0,
+                s.game.map_or("?".into(), |loss| format!("{:.2}%", -loss * 100.0)),
             ),
             Err(e) => println!("{codec:6} {path:8} {e}"),
         }

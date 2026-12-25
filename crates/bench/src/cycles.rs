@@ -4,7 +4,7 @@
 use std::time::{Duration, Instant};
 
 use windows::Win32::System::{
-    Threading::{GetCurrentProcess, GetCurrentThread},
+    Threading::{GetCurrentProcess, GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST},
     WindowsProgramming::{QueryProcessCycleTime, QueryThreadCycleTime},
 };
 
@@ -27,6 +27,13 @@ impl Clock {
         work();
         (process() - before) as f64 / self.0
     }
+}
+
+/// Puts this thread before those of other programs. Latch does the same with the
+/// one that records.
+pub fn hurry() {
+    // SAFETY: the handle always means the calling thread.
+    let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
 }
 
 fn thread() -> u64 {
