@@ -362,6 +362,7 @@ fn video(app: &mut App, ui: &mut Ui, state: &State) {
     let codec_waits = of_video(|to, from| to.video.codec = from.video.codec);
     let path_waits = of_video(|to, from| to.video.encoder = from.video.encoder);
     let ten_waits = of_video(|to, from| to.video.ten_bit = from.video.ten_bit);
+    let full_waits = of_video(|to, from| to.video.full_colour = from.video.full_colour);
     let skip_waits = of_video(|to, from| to.capture.skip_static = from.capture.skip_static);
 
     let (capture, video) = (&mut app.draft.capture, &mut app.draft.video);
@@ -440,16 +441,17 @@ fn video(app: &mut App, ui: &mut Ui, state: &State) {
         }
     });
     Row::new("Mostrar o cursor", "").waits(cursor_waits).toggle(ui, &mut capture.cursor);
-    fold(ui, "Codec, acesso à placa, cor de 10 bits", |ui| {
+    // An empty list means that the daemon could not find out.
+    let unknown = state.codecs.is_empty();
+    fold(ui, "Codec, acesso à placa, cores", |ui| {
         let hint = match video.codec {
             Codec::Av1 => "A melhor imagem por megabyte.",
-            Codec::Hevc => "Quase igual ao AV1, com arquivos maiores.",
+            Codec::Hevc => "Quase igual ao AV1, com arquivos maiores. O único com cor completa.",
             Codec::H264 => "Abre em qualquer programa, com arquivos bem maiores.",
         };
         Row::new("Codec", hint).waits(codec_waits).show(ui, |ui| {
             let options = [(Codec::Av1, "AV1"), (Codec::Hevc, "HEVC"), (Codec::H264, "H.264")];
-            // An empty list means that the daemon could not find out.
-            let possible = |c| state.codecs.is_empty() || state.codecs.contains(&c);
+            let possible = |c| unknown || state.codecs.contains(&c);
             segments(ui, &mut video.codec, &options, possible);
         });
         let hint = match video.encoder {
@@ -459,6 +461,24 @@ fn video(app: &mut App, ui: &mut Ui, state: &State) {
         Row::new("Acesso à placa", hint).waits(path_waits).show(ui, |ui| {
             let options = [(EncoderPath::Auto, "Direto"), (EncoderPath::Windows, "Windows")];
             segments(ui, &mut video.encoder, &options, |_| true);
+        });
+        let known = unknown || state.full_colour;
+        let full = known && video.codec == Codec::Hevc && video.encoder == EncoderPath::Auto;
+        let hint = if full {
+            "Letras e bordas coloridas como na tela. Pesa um pouco mais no jogo, e nem todo \
+             programa abre."
+        } else if known {
+            "Só existe em HEVC com acesso direto."
+        } else {
+            "Não existe nesta placa."
+        };
+        ui.add_enabled_ui(full, |ui| {
+            // Shown as off where it does not work, but the choice stays.
+            let mut on = video.full_colour && full;
+            Row::new("Cor completa", hint).waits(full_waits).toggle(ui, &mut on);
+            if full {
+                video.full_colour = on;
+            }
         });
         let ten = video.codec != Codec::H264;
         video.ten_bit &= ten;
