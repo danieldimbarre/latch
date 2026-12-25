@@ -35,6 +35,8 @@ pub const REVISION: u32 = 1;
 
 /// A frame that takes longer will never be finished.
 const PATIENCE_MS: u32 = 5000;
+/// Time between two looks whether the GPU is still there.
+const LOOK_MS: u32 = 250;
 /// The driver keeps the sizes of finished frames until somebody asks for them.
 /// That happens after this many frames.
 const SIZES: usize = 256;
@@ -278,18 +280,23 @@ impl Session {
     /// whether there was one.
     pub fn collect(&mut self, wait: bool, take: impl FnOnce(&[u8])) -> Result<bool, Error> {
         let Some(&output) = self.running.front() else { return Ok(false) };
-        let done = self.outputs[output].done;
-        // SAFETY: the event lives as long as the output, and the GPU does not
-        // use the buffer any more once it is set.
-        let taken = unsafe {
-            if WaitForSingleObject(done, if wait { PATIENCE_MS } else { 0 }) != WAIT_OBJECT_0 {
-                if !wait {
-                    return Ok(false);
-                }
-                // Nothing will come any more.
-                self.running.clear();
-                return Err(self.reason(Error::Failed("the GPU does not finish a frame")));
+        let (done, time) = (self.outputs[output].done, if wait { LOOK_MS } else { 0 });
+        let mut looks = PATIENCE_MS / LOOK_MS;
+        // SAFETY: the event lives as long as the output.
+        while unsafe { WaitForSingleObject(done, time) } != WAIT_OBJECT_0 {
+            if !wait {
+                return Ok(false);
             }
+            looks -= 1;
+            // After a reset of the GPU nobody finishes the frame.
+            let error = self.reason(Error::Failed("the GPU does not finish a frame"));
+            if looks == 0 || matches!(error, Error::DeviceLost) {
+                self.running.clear();
+                return Err(error);
+            }
+        }
+        // SAFETY: the GPU does not use the buffer any more.
+        let taken = unsafe {
             self.map(&self.outputs[output].buffer, |all| {
                 let end = end_of(all);
                 take(&all[..end]);
@@ -299,7 +306,7 @@ impl Session {
         };
         self.running.pop_front();
         self.free.push(output);
-        let size = taken?;
+        let size = taken.map_err(|e| self.reason(e))?;
         if size == 0 {
             return Err(self.reason(Error::Failed("the GPU returned an empty frame")));
         }
@@ -314,7 +321,8 @@ impl Session {
     /// with those that were found. Returns how many it told.
     fn compare_sizes(&mut self) -> Result<usize, Error> {
         // SAFETY: a question that does not change the stream.
-        let told = unsafe { self.driver.finished(SIZES + Self::RUNNING)? };
+        let told = unsafe { self.driver.finished(SIZES + Self::RUNNING) };
+        let told = told.map_err(|e| self.reason(e))?;
         let first = self.count + 1 - (self.running.len() + self.sizes.len()) as u32;
         let mut same = 0;
         for (number, size) in told {
