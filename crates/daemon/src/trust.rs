@@ -7,7 +7,8 @@
 //! driver.
 
 use std::{
-    fs,
+    fs::{self, File},
+    io::Write,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering::Relaxed},
 };
@@ -90,10 +91,7 @@ impl Trust {
         if trust.record.strikes >= STRIKES {
             return None;
         }
-        // Counts as a strike until the opposite is known.
-        trust.open = true;
-        trust.record.strikes += 1;
-        trust.write();
+        trust.open();
         if !trust.record.passed {
             let result = check_apart(&target.monitor.id, settings, stop);
             if stop.load(Relaxed) {
@@ -111,6 +109,14 @@ impl Trust {
             trust.write();
         }
         Some(trust)
+    }
+
+    /// From now on this counts as a strike, until the opposite is known.
+    pub fn open(&mut self) {
+        if !std::mem::replace(&mut self.open, true) {
+            self.record.strikes += 1;
+            self.write();
+        }
     }
 
     /// Everything went well for a while, or until the end.
@@ -135,7 +141,11 @@ impl Trust {
     fn write(&self) {
         let text = fs::read_to_string(&self.file).unwrap_or_default();
         let text = replace(&text, &self.driver, &self.video, self.record);
-        if let Err(e) = fs::write(&self.file, text) {
+        // A driver can also take Windows down with it. Only what has reached the
+        // disk is there afterwards.
+        let written = File::create(&self.file)
+            .and_then(|mut file| file.write_all(text.as_bytes()).and_then(|()| file.sync_all()));
+        if let Err(e) = written {
             log!("{}: {e}", self.file.display());
         }
     }
@@ -184,21 +194,24 @@ pub mod tests {
             driver: "1.2/e20b/1".into(),
             video: "a".into(),
             record,
-            open: true,
+            open: false,
         };
         let known =
             || find(&fs::read_to_string(folder.join("intel.txt")).unwrap(), "1.2/e20b/1", "a");
         // A recording that ends well leaves nothing behind.
-        let mut first = trust(Record { passed: true, strikes: 1 });
-        first.write();
+        let mut first = trust(Record { passed: true, strikes: 0 });
+        first.open();
+        first.open();
         assert_eq!(known().strikes, 1, "a crash now would count");
         first.keep();
         first.keep();
         assert_eq!(known(), Record { passed: true, strikes: 0 });
-        // Trouble after that counts once.
+        // Trouble counts once, whether it was expected or not.
         first.strike(false);
         assert_eq!(known(), Record { passed: true, strikes: 1 });
-        trust(Record { passed: true, strikes: 2 }).strike(true);
+        let mut second = trust(Record { passed: true, strikes: 1 });
+        second.open();
+        second.strike(true);
         assert_eq!(known(), Record { passed: false, strikes: 2 });
         fs::remove_dir_all(&folder).unwrap();
     }

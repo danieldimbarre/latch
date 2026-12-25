@@ -54,6 +54,9 @@ const AWAY: i64 = 2 * TICKS_PER_SECOND;
 const SEARCH: Duration = Duration::from_secs(5);
 /// Seconds after which the start is over and its memory can be given back.
 const SETTLED: i64 = 10;
+/// A crash counts against the encoder without oneVPL for this long after it does
+/// something for the first time.
+const PROBATION: Duration = Duration::from_secs(60);
 const LOST: &str = "a GPU reiniciou";
 /// What helps when a laptop starts Latch on the wrong GPU.
 const OTHER_GPU: &str = "o Windows abriu o Latch na outra placa de vídeo. Em Configurações, \
@@ -737,6 +740,9 @@ impl<'a> VideoThread<'a> {
         self.settled = false;
         self.direct = Direct::default();
         let result = self.film(&mut target, size, &mut *encoder);
+        // A crash while it closes counts too.
+        self.doubt();
+        drop(encoder);
         if let Some(mut trust) = self.trust.take() {
             let (all, direct) = self.direct.pictures;
             log!("{direct} of {all} pictures were read straight from Windows");
@@ -766,6 +772,13 @@ impl<'a> VideoThread<'a> {
         }
     }
 
+    /// The encoder is about to do something for the first time. If it is the one
+    /// without oneVPL, a crash counts against it until the returned moment.
+    fn doubt(&mut self) -> Option<Instant> {
+        self.trust.as_mut()?.open();
+        Some(Instant::now() + PROBATION)
+    }
+
     fn film(
         &mut self,
         target: &mut Target,
@@ -785,7 +798,7 @@ impl<'a> VideoThread<'a> {
         let mut seen = None;
         let mut seconds = 0;
         let mut trim = Some(self.shared.epoch.ticks(counter()) / TICKS_PER_SECOND + SETTLED);
-        let mut proven = Some(Instant::now() + Duration::from_secs(60));
+        let mut proven = self.doubt();
         while !self.stop.load(Relaxed) {
             let mut now = self.ticker.wait();
             if now / TICKS_PER_SECOND != seconds {
@@ -854,6 +867,9 @@ impl<'a> VideoThread<'a> {
                         self.count(gap, picture.count);
                         let direct = self.direct.next(gap) && may_skip && encoder.reads_desktop();
                         if let Some(desktop) = picture.plain().filter(|_| direct) {
+                            if self.direct.pictures.1 == 0 {
+                                proven = self.doubt();
+                            }
                             let started = Instant::now();
                             self.encode(encoder, |e, sink| e.encode_desktop(desktop, now, sink))?;
                             drop(picture);
