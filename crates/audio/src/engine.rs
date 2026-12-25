@@ -347,7 +347,8 @@ impl Worker {
                     *to = (value * 32767.0) as i16;
                 }
                 live[i].peak.fetch_max(peak.min(1.0).to_bits(), Relaxed);
-                track.silent = if peak == 0.0 { track.silent + 1 } else { 0 };
+                // Sound below one step of 16 bits is silence too.
+                track.silent = if pcm == [0; BLOCK * 2] { track.silent + 1 } else { 0 };
                 if track.silent > SETTLED {
                     (self.sink)(i, at, &aac::SILENCE);
                 } else if track.encoder.encode(&pcm, &mut self.packet).is_ok()
