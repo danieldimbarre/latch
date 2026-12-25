@@ -299,8 +299,10 @@ impl Session {
         let taken = unsafe {
             self.map(&self.outputs[output].buffer, |all| {
                 let end = end_of(all);
-                take(&all[..end]);
-                all[..end].fill(0);
+                if end > 0 {
+                    take(&all[..end]);
+                    all[..end].fill(0);
+                }
                 end
             })
         };
