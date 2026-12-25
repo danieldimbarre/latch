@@ -273,7 +273,7 @@ mod tests {
         format: DXGI_FORMAT,
         bind: i32,
         pixels: Option<&[u32]>,
-    ) -> ID3D11Texture2D {
+    ) -> Result<ID3D11Texture2D> {
         unsafe {
             let desc = D3D11_TEXTURE2D_DESC {
                 Width: w,
@@ -293,10 +293,9 @@ mod tests {
                 SysMemSlicePitch: 0,
             });
             let mut out = None;
-            device
-                .CreateTexture2D(&desc, data.as_ref().map(|d| d as *const _), Some(&mut out))
-                .unwrap();
-            out.unwrap()
+            let data = data.as_ref().map(|d| d as *const _);
+            device.CreateTexture2D(&desc, data, Some(&mut out))?;
+            Ok(out.unwrap())
         }
     }
 
@@ -304,19 +303,120 @@ mod tests {
     const TARGET: i32 = D3D11_BIND_RENDER_TARGET.0;
     const ENCODER: i32 = TARGET | D3D11_BIND_VIDEO_ENCODER.0;
 
-    /// Reads the brightness of a pixel.
-    fn luma(target: &crate::Target, from: &ID3D11Texture2D, x: usize, y: usize) -> u8 {
+    /// Reads the brightness and the two colour values of a pixel, in the eight
+    /// or ten bits of the texture.
+    fn pixel(target: &crate::Target, from: &ID3D11Texture2D, x: usize, y: usize) -> [u16; 3] {
         unsafe {
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             from.GetDesc(&mut desc);
-            let staging =
-                texture(&target.device, (desc.Width, desc.Height), DXGI_FORMAT_NV12, 0, None);
+            let size = (desc.Width, desc.Height);
+            let staging = texture(&target.device, size, desc.Format, 0, None).unwrap();
             target.context.CopyResource(&staging, from);
             let mut map = D3D11_MAPPED_SUBRESOURCE::default();
             target.context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut map)).unwrap();
-            let value = *map.pData.cast::<u8>().add(y * map.RowPitch as usize + x);
+            let row = |y: usize| map.pData.cast::<u8>().add(y * map.RowPitch as usize);
+            // One pair of colour values for four pixels, below the brightness.
+            let (pair, colour) = (x / 2 * 2, row(size.1 as usize + y / 2));
+            let value = match desc.Format {
+                DXGI_FORMAT_NV12 => [*row(y).add(x), *colour.add(pair), *colour.add(pair + 1)]
+                    .map(|value| value as u16),
+                DXGI_FORMAT_P010 => {
+                    let colour = colour.cast::<u16>();
+                    [*row(y).cast::<u16>().add(x), *colour.add(pair), *colour.add(pair + 1)]
+                        .map(|value| value >> 6)
+                }
+                DXGI_FORMAT_AYUV => {
+                    let packed = row(y).add(x * 4);
+                    [*packed.add(2), *packed.add(1), *packed].map(|value| value as u16)
+                }
+                DXGI_FORMAT_Y410 => {
+                    let packed = *row(y).cast::<u32>().add(x);
+                    [packed >> 10, packed, packed >> 20].map(|value| (value & 1023) as u16)
+                }
+                other => panic!("unexpected format {other:?}"),
+            };
             target.context.Unmap(&staging, 0);
             value
+        }
+    }
+
+    fn luma(target: &crate::Target, from: &ID3D11Texture2D, x: usize, y: usize) -> u16 {
+        pixel(target, from, x, y)[0]
+    }
+
+    /// Converts a picture of 640 by 360 pixels without scaling it.
+    fn converted(
+        target: &crate::Target,
+        picture: &[u32],
+        format: DXGI_FORMAT,
+    ) -> Result<ID3D11Texture2D> {
+        let (device, context, size) = (&target.device, &target.context, (640, 360));
+        let picture = texture(device, size, BGRA, TARGET, Some(picture))?;
+        let output = texture(device, size, format, ENCODER, None)?;
+        let surfaces = std::slice::from_ref(&output);
+        let processor = Processor::new(device, context, size, 0, size, false, surfaces)?;
+        processor.convert(processor.input(&picture)?, None, 0)?;
+        Ok(output)
+    }
+
+    /// With eight bits, video has fewer steps from black to white than the
+    /// screen, so some neighbouring shades become the same one. Ten bits keep all
+    /// of them.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn ten_bits_keep_every_shade() {
+        let target = crate::Target::open("").unwrap();
+        let greys: Vec<u32> =
+            (0..640 * 360).map(|i| 0xff00_0000 | ((i % 640 / 2).min(255) * 0x01_01_01)).collect();
+        for (format, shades, black, white) in [
+            (DXGI_FORMAT_NV12, 220, 16, 235),
+            (DXGI_FORMAT_P010, 256, 64, 940),
+            (DXGI_FORMAT_AYUV, 220, 16, 235),
+            (DXGI_FORMAT_Y410, 256, 64, 940),
+        ] {
+            let output = match converted(&target, &greys, format) {
+                Ok(output) => output,
+                // Every GPU has to write the first one.
+                Err(e) if format != DXGI_FORMAT_NV12 => {
+                    println!("{format:?}: {e}");
+                    continue;
+                }
+                Err(e) => panic!("{e}"),
+            };
+            let mut seen: Vec<_> = (0..256).map(|v| luma(&target, &output, v * 2, 180)).collect();
+            assert!(seen.is_sorted());
+            assert!(seen[0].abs_diff(black) <= 1 && seen[255].abs_diff(white) <= 1, "{seen:?}");
+            seen.dedup();
+            assert_eq!(seen.len(), shades, "{format:?}");
+        }
+    }
+
+    /// The usual formats have one colour for four pixels, so a thin line loses
+    /// most of its colour.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn full_colour_keeps_a_thin_line() {
+        let target = crate::Target::open("").unwrap();
+        let lines: Vec<u32> = (0..640 * 360)
+            .map(|i| if i % 640 % 8 == 3 { 0xffff_0000 } else { 0xff00_0000 })
+            .collect();
+        let near = |a: [u16; 3], b: [u16; 3]| a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 2);
+        let output = converted(&target, &lines, DXGI_FORMAT_NV12).unwrap();
+        let faded = pixel(&target, &output, 323, 180);
+        assert!(faded[2] < 200, "{faded:?}");
+        for (format, scale) in [(DXGI_FORMAT_AYUV, 1), (DXGI_FORMAT_Y410, 4)] {
+            let output = match converted(&target, &lines, format) {
+                Ok(output) => output,
+                Err(e) => {
+                    println!("{format:?}: {e}");
+                    continue;
+                }
+            };
+            let (red, black) = ([63, 102, 240], [16, 128, 128]);
+            for (x, wanted) in [(322, black), (323, red), (324, black)] {
+                let value = pixel(&target, &output, x, 180);
+                assert!(near(value, wanted.map(|v| v * scale)), "{format:?}, {x}: {value:?}");
+            }
         }
     }
 
@@ -329,11 +429,11 @@ mod tests {
         let picture: Vec<u32> = (0..640 * 360)
             .map(|i| if i % 640 < 320 && i / 640 < 180 { 0xffff_ffff } else { 0xff00_0000 })
             .collect();
-        let picture = texture(&target.device, (640, 360), BGRA, TARGET, Some(&picture));
+        let picture = texture(&target.device, (640, 360), BGRA, TARGET, Some(&picture)).unwrap();
         // Quarter turns clockwise and the corner where the white ends up.
         for (turns, corner) in [(0, (0, 0)), (1, (1, 0)), (2, (1, 1)), (3, (0, 1))] {
             let size = if turns % 2 == 1 { (360, 640) } else { (640, 360) };
-            let output = texture(&target.device, size, DXGI_FORMAT_NV12, ENCODER, None);
+            let output = texture(&target.device, size, DXGI_FORMAT_NV12, ENCODER, None).unwrap();
             let surfaces = std::slice::from_ref(&output);
             let processor =
                 Processor::new(&target.device, &target.context, size, turns, size, false, surfaces)
@@ -357,11 +457,11 @@ mod tests {
         let (device, context) = (&target.device, &target.context);
         let size = (640, 360);
         let black = vec![0xff00_0000; 640 * 360];
-        let desktop = texture(device, size, BGRA, TARGET, Some(&black));
+        let desktop = texture(device, size, BGRA, TARGET, Some(&black)).unwrap();
         let shape: Vec<u32> =
             (0..32 * 32).map(|i| if i % 32 < 16 { 0xffff_ffff } else { 0x80ff_ffff }).collect();
-        let shape = texture(device, (32, 32), BGRA, TARGET, Some(&shape));
-        let output = texture(device, size, DXGI_FORMAT_NV12, ENCODER, None);
+        let shape = texture(device, (32, 32), BGRA, TARGET, Some(&shape)).unwrap();
+        let output = texture(device, size, DXGI_FORMAT_NV12, ENCODER, None).unwrap();
         let surfaces = std::slice::from_ref(&output);
         let processor = Processor::new(device, context, size, 0, size, false, surfaces).unwrap();
         assert!(processor.blends);
@@ -370,7 +470,7 @@ mod tests {
         processor.convert(processor.input(&desktop).unwrap(), cursor, 0).unwrap();
         let luma = |x, y| luma(&target, &output, x, y);
         let points = [luma(50, 50), luma(108, 116), luma(124, 116), luma(140, 116)];
-        for (value, wanted) in points.iter().zip([16u8, 235, 126, 16]) {
+        for (value, wanted) in points.iter().zip([16, 235, 126, 16]) {
             assert!(value.abs_diff(wanted) <= 3, "{points:?}");
         }
         // A cursor that hangs over an edge shows the part that is left.
