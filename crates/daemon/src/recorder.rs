@@ -867,10 +867,10 @@ impl<'a> VideoThread<'a> {
                         self.count(gap, picture.count);
                         let direct = self.direct.next(gap) && may_skip && encoder.reads_desktop();
                         if let Some(desktop) = picture.plain().filter(|_| direct) {
+                            let started = Instant::now();
                             if self.direct.pictures.1 == 0 {
                                 proven = self.doubt();
                             }
-                            let started = Instant::now();
                             self.encode(encoder, |e, sink| e.encode_desktop(desktop, now, sink))?;
                             drop(picture);
                             self.held(started.elapsed());
