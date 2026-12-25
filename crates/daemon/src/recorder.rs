@@ -17,7 +17,7 @@ use latch_capture::{Duplication, Grab, Target};
 use latch_core::{
     config::{BufferMode, Config, EncoderPath},
     media::{AudioFormat, Epoch, Packet, TICKS_PER_SECOND, VideoFormat},
-    ring::{BlockStore, Limits, Ring, Snapshot, SpillJob},
+    ring::{BlockStore, Frozen, Limits, Ring, Snapshot, SpillJob},
 };
 use latch_encode::{Backend, Encoded, Encoder, Settings};
 use windows::{
@@ -324,15 +324,15 @@ fn freeze(
         }
         shared.waiting.fetch_sub(1, Relaxed);
     }
-    let (video, snapshot, end) = {
+    let (video, frozen, end) = {
         // Both at once, because another encoder may take over at any time.
         let video = shared.video.lock().unwrap();
         let ring = shared.ring.lock().unwrap();
         let end = end.unwrap_or(i64::MAX).min(ring.last_video_dts());
-        let snapshot = ring.snapshot(end, request.seconds.unwrap_or(ring.limits().seconds));
-        (video.format.clone(), snapshot, end)
+        let frozen = ring.freeze(end, request.seconds.unwrap_or(ring.limits().seconds));
+        (video.format.clone(), frozen, end)
     };
-    let snapshot = snapshot.ok_or("ainda não há nada gravado")?;
+    let snapshot = frozen.and_then(Frozen::index).ok_or("ainda não há nada gravado")?;
     let video = video.ok_or("o encoder não iniciou")?;
     let audio = shared.audio.lock().unwrap().clone();
     let movie = latch_mux::Movie {

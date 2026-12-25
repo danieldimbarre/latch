@@ -248,7 +248,8 @@ pub struct Ring {
     /// The open block and its fill level.
     open: PageBuf,
     fill: usize,
-    gops: VecDeque<Gop>,
+    /// The last one grows. The others never change, so clips share them.
+    gops: VecDeque<Arc<Gop>>,
     slots: Arc<Slots>,
     jobs: Vec<SpillJob>,
     /// Queued for disk but still in RAM; indices into the log.
@@ -294,18 +295,20 @@ impl Ring {
             // A clip that is about to be frozen can end before this key frame,
             // but not before the last one.
             self.evict(self.gops.back().map_or(packet.dts, |g| g.start));
-            self.gops.push_back(Gop {
+            self.gops.push_back(Arc::new(Gop {
                 base: self.head(),
                 start: packet.dts,
                 // Two seconds of 60 fps video and three audio tracks.
                 entries: Vec::with_capacity(self.gops.back().map_or(420, |g| g.entries.len() + 8)),
-            });
+            }));
         }
         if packet.track != 0 && gap {
             return;
         }
         let head = self.head();
         let Some(gop) = self.gops.back_mut() else { return };
+        // Copies it if a clip that was just frozen still uses it.
+        let gop = Arc::make_mut(gop);
         gop.entries.push(Entry {
             offset: (head - gop.base) as u32,
             packed: packet.data.len() as u32
@@ -447,27 +450,60 @@ impl Ring {
         self.last_dts
     }
 
-    /// Freezes the last `seconds` before `end`. This copies the sample index
-    /// and at most one open block; all sealed blocks are shared.
-    pub fn snapshot(&self, end: i64, seconds: u32) -> Option<Snapshot> {
+    /// Freezes the last `seconds` before `end`. The recording waits for this,
+    /// so it only shares GOPs and sealed blocks and copies the open block.
+    pub fn freeze(&self, end: i64, seconds: u32) -> Option<Frozen> {
         let from = end - seconds as i64 * TICKS_PER_SECOND;
         // The clip starts on the last key frame at or before the wanted time,
-        // so it is never shorter than asked for.
-        let first = self.gops.iter().rposition(|g| g.start <= from).unwrap_or(0);
-        let start = self.gops.get(first)?.start;
-        let mut samples = Vec::new();
-        for (i, gop) in self.gops.iter().enumerate().skip(first.saturating_sub(LEAD)) {
+        // so it is not shorter than asked for. If the ring holds less, the clip
+        // starts on the oldest key frame.
+        let first = self.gops.partition_point(|g| g.start <= from).saturating_sub(1);
+        let lead = first.min(LEAD);
+        let gops: Vec<_> = self.gops.range(first - lead..).cloned().collect();
+        let first_block = gops.first()?.base / BLOCK_SIZE as u64;
+        let skip = (first_block - self.first_block) as usize;
+        let blocks = self.blocks.range(skip..).cloned().collect();
+        let tail = (self.fill > 0).then(|| {
+            let mut copy = PageBuf::new();
+            copy[..self.fill].copy_from_slice(&self.open[..self.fill]);
+            copy
+        });
+        Some(Frozen { end, lead, gops, first_block, blocks, tail })
+    }
+
+    /// Both steps at once, for a ring that nothing records into.
+    pub fn snapshot(&self, end: i64, seconds: u32) -> Option<Snapshot> {
+        self.freeze(end, seconds)?.index()
+    }
+}
+
+/// A frozen replay whose samples are not listed yet.
+pub struct Frozen {
+    end: i64,
+    /// GOPs before the one that the clip starts with.
+    lead: usize,
+    gops: Vec<Arc<Gop>>,
+    /// Log index of `blocks[0]`.
+    first_block: u64,
+    blocks: Vec<Arc<Block>>,
+    tail: Option<PageBuf>,
+}
+
+impl Frozen {
+    /// Lists the samples. The recording can go on meanwhile.
+    pub fn index(self) -> Option<Snapshot> {
+        let Self { end, lead, gops, first_block, mut blocks, tail } = self;
+        let start = gops[lead].start;
+        // Video is cut at GOPs; audio keeps two frames of lead-in so that the
+        // decoder has settled when the clip starts.
+        let audio = start - 2 * 1024 * crate::media::TICKS_PER_AUDIO_SAMPLE;
+        let mut samples = Vec::with_capacity(gops.iter().map(|g| g.entries.len()).sum());
+        for (i, gop) in gops.iter().enumerate() {
             for e in &gop.entries {
                 let track = (e.packed >> LEN_BITS & 31) as u8;
                 let dts = gop.start + e.dts as i64;
-                let video = track == 0;
-                // Video is cut at GOPs; audio keeps two frames of lead-in so
-                // that the decoder has settled when the clip starts.
-                let lead = 2 * 1024 * crate::media::TICKS_PER_AUDIO_SAMPLE;
-                if (video && i < first) || (!video && dts < start - lead) {
-                    continue;
-                }
-                if dts > end {
+                let early = if track == 0 { i < lead } else { dts < audio };
+                if early || dts > end {
                     continue;
                 }
                 samples.push(Sample {
@@ -480,19 +516,15 @@ impl Ring {
                 });
             }
         }
-        let low = samples.iter().map(|s| s.position).min()?;
-        let high = samples.iter().map(|s| s.position + s.len as u64).max()?;
+        // The log only grows, so its first and last sample are the ends.
+        let low = samples.first()?.position;
+        let high = samples.last().map(|s| s.position + s.len as u64)?;
         let block = BLOCK_SIZE as u64;
         let (from_block, to_block) = (low / block, high.div_ceil(block));
-        let sealed = self.first_block + self.blocks.len() as u64;
-        let blocks: Vec<_> = (from_block..to_block.min(sealed))
-            .map(|i| self.blocks[(i - self.first_block) as usize].clone())
-            .collect();
-        let tail = (to_block > sealed).then(|| {
-            let mut copy = PageBuf::new();
-            copy[..self.fill].copy_from_slice(&self.open[..self.fill]);
-            copy
-        });
+        let sealed = first_block + blocks.len() as u64;
+        blocks.truncate((to_block.min(sealed) - first_block) as usize);
+        blocks.drain(..((from_block - first_block) as usize).min(blocks.len()));
+        let tail = tail.filter(|_| to_block > sealed);
         Some(Snapshot { samples, start, base: from_block * block, end: high, blocks, tail })
     }
 }
@@ -711,6 +743,24 @@ mod tests {
         assert!(snapshot.samples[0].key);
         assert!(ring.usage().bytes < 29 * 60 * 20_000);
         check(&snapshot, None, 20_000);
+    }
+
+    /// The samples are listed while the recording goes on.
+    #[test]
+    fn a_frozen_replay_does_not_change() {
+        let len = 30_011;
+        let store = MemoryStore::default();
+        let mut ring = Ring::new(limits(10), 4 << 20, true);
+        feed(&mut ring, Some(&store), 0..1000, len);
+        let end = ring.last_video_dts();
+        let wanted = ring.snapshot(end, 10).unwrap();
+        let frozen = ring.freeze(end, 10).unwrap();
+        // Fills the open GOP and block, then replaces everything.
+        feed(&mut ring, Some(&store), 1000..4000, len);
+        let clip = frozen.index().unwrap();
+        assert_eq!(clip.samples, wanted.samples);
+        assert_eq!((clip.start, clip.base, clip.end), (wanted.start, wanted.base, wanted.end));
+        check(&clip, Some(&store), len);
     }
 
     #[test]
