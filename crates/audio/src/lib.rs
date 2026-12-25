@@ -7,6 +7,7 @@
 mod aac;
 mod apps;
 mod engine;
+mod output;
 mod timeline;
 mod wasapi;
 
@@ -14,6 +15,7 @@ use std::fmt;
 
 pub use apps::playing as playing_apps;
 pub use engine::{Engine, Sink};
+pub use output::play;
 pub use wasapi::{Device, microphones};
 
 pub const SAMPLE_RATE: u32 = 48_000;

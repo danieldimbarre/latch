@@ -15,7 +15,6 @@ latch-mux.workspace = true
 windows = { workspace = true, features = [
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
-    "Win32_Media_Audio",
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",

@@ -39,6 +39,7 @@ Almost all processor time of a recording goes to the video driver and to Windows
 - **One thread reads all sources every 20 ms.** Events would wake it six times as often. With longer pauses sound gets lost, because Windows keeps only about 30 ms of a program.
 - **A clip waits for its last sound**, and so does a recording that stops. Sound arrives a little later than the picture of the same moment.
 - **The buffer keeps a few seconds more than the replay shows.** The first sound of a clip can lie before its first picture, and a key frame can arrive between the key press and the clip.
+- **The confirmation sound stays out of the clips.** Windows can hide a sound from every recording of programs. The flag for it is in the headers of Windows 10 but not in the documentation, so if it is refused, the sound plays without it. A recording of the whole device, such as the one of a remote desktop, still has the sound.
 
 ### Buffer and clips
 
