@@ -16,7 +16,7 @@ Five more are about [`crates/intel`](../../crates/intel), which drives Intel GPU
 | File | About | Proven | What came of it |
 |---|---|---|---|
 | [Follow.lean](Follow.lean) | What each frame is predicted from | Every decoder has the pictures that it needs, and no texture is overwritten too early. 4 textures are enough and 3 never are | The order of the frames, without B-frames |
-| [Buffers.lean](Buffers.lean) | Surfaces and output buffers | A free one of each is always there, and a picture of Windows is free again when the program gives it back. 3 surfaces and 2 buffers are enough, and one less of either is not | The least video memory |
+| [Buffers.lean](Buffers.lean) | Surfaces and output buffers | A free one of each is always there, and every picture is encoded once and in order. A picture of Windows is free again when the program gives it back. 4 surfaces and 2 buffers are enough, and one less of either is not | The least video memory |
 | [Scan.lean](Scan.lean) | Where the data of a frame end | The first 16 zeros are always behind the data, so the end can be found without a question to the driver | A call less per frame |
 | [Bits.lean](Bits.lean) | Writing the headers of the stream | A reader gets every value back, and no start code appears inside a header | Headers without oneVPL |
 | [Work.lean](Work.lean) | Calls, threads and copies per frame | Compared with a recording of oneVPL, the library does nothing more often and some things less often. So it is cheaper on every computer, whatever a call or a copy costs there | The library itself |

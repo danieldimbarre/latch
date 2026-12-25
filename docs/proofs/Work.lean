@@ -257,9 +257,10 @@ buffer. `asks`: once in 256 frames it asks the driver for the sizes too. -/
 def take (asks : Bool) (bytes : Nat) : Tick :=
   ⟨0, .map, bytes + bytes, bytes + bytes⟩ :: if asks then [⟨0, .ask, 0, 0⟩] else []
 
-/-- The same tick without oneVPL. The frame before is finished by now. -/
+/-- The same tick without oneVPL. The card converts this picture and encodes the one before. The
+frame that started a tick ago is finished by now. -/
 def own (asks : Bool) (bytes : Nat) : Tick :=
-  take asks bytes ++ [⟨0, .picture, 0, 0⟩, ⟨0, .event, 0, 0⟩, ⟨0, .submit, 0, 0⟩,
+  ⟨0, .picture, 0, 0⟩ :: take asks bytes ++ [⟨0, .event, 0, 0⟩, ⟨0, .submit, 0, 0⟩,
     ⟨0, .finish, 0, 0⟩]
 
 /-- The card reads the picture straight from Windows, and the program waits for it. -/

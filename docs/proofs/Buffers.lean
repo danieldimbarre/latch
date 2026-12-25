@@ -1,27 +1,31 @@
 /-!
 # A surface and a buffer for every frame
 
-Model of `encode`, `encode_desktop` and `free_surface` (`crates/encode/src/intel.rs`) on top of
-`submit` and `collect` (`crates/intel/src/lib.rs`). A new picture goes into a free surface, and the
-card writes the frame into an output buffer. At most `running` frames are at the card. Before
-another one starts, the program collects those that are finished and waits for the oldest if there
-are still too many. A picture can also be read straight from Windows. The program then waits for
-that frame, because Windows wants the picture back.
+Model of `encode`, `encode_desktop`, `flush` and `free_surface` (`crates/encode/src/intel.rs`) on top
+of `submit` and `collect` (`crates/intel/src/lib.rs`). A new picture goes into a free surface. The
+card converts it there, and in the next tick it starts to encode it into an output buffer. At most
+`running` frames are at the card. Before another one starts, the program collects those that are
+finished and waits for the oldest if there are still too many. A picture can also be read straight
+from Windows. The program then waits for that frame, because Windows wants the picture back.
 
 A step is one tick of the recording. How many frames are finished when the program looks is left
 open, so the theorems hold however long each frame takes.
 
 Proven, for any mix of new, repeated and direct pictures:
 
-* `never_fails`: with as many output buffers as frames at the card, and one surface more, there is
+* `never_fails`: with as many output buffers as frames at the card, and two surfaces more, there is
   always a free one of both. Nothing in the program checks for that case, so it must not happen.
 * `buffers_apart`: a buffer is either free or belongs to one frame at the card.
-* `surface_is_free`: a new picture never goes into a surface that the card still reads, nor into
-  the one that may be repeated.
+* `surface_is_free`: a new picture never goes into a surface that the card reads or will read, nor
+  into the one that may be repeated.
+* `in_order`, `flush_sends_all`: the card gets every picture once and in order, and after the end
+  none is left.
 * `direct_leaves_nothing`: after a direct picture, no frame is at the card any more.
+* `starts_at_once`: a surface between two direct pictures does not wait, so Windows never waits for
+  two frames then.
 * `waits_only_for_old`: the program only ever waits for a frame that began `running` ticks ago or
   earlier, apart from direct pictures.
-* `encoder_never_fails`, `fewest`: the encoder has 2 buffers and 3 surfaces, and one less of either
+* `encoder_never_fails`, `fewest`: the encoder has 2 buffers and 4 surfaces, and one less of either
   is not enough.
 
 That a collected buffer is ready for the next frame is shown in `Scan.lean`.
@@ -43,8 +47,14 @@ structure State where
   running : List Frame
   /-- Free output buffers, the one that is taken next first. -/
   free : List Nat
-  /-- The surface that was encoded last. It may be repeated. -/
+  /-- Surface and tick of the last picture, if the card does not encode it yet. -/
+  waiting : Option (Nat × Nat)
+  /-- The surface that was filled last. It may be repeated. -/
   last : Option Nat
+  /-- Whether the last picture belonged to Windows. -/
+  direct : Bool
+  /-- The ticks of all pictures that the card was given, in this order. -/
+  sent : List Nat
   deriving DecidableEq, Repr
 
 structure Sizes where
@@ -72,33 +82,56 @@ def collect (left seen : Nat) (s : State) : State :=
     running := s.running.drop n
     free := ((s.running.take n).map (·.output)).reverse ++ s.free }
 
-/-- `none` stands for the `expect` that fails. -/
-def submit (tick : Nat) (surface : Option Nat) (s : State) : Option State :=
-  match s.free with
+/-- Makes room and starts the frame with the picture of tick `time`. `none` stands for the `expect`
+that fails. -/
+def submit (z : Sizes) (tick seen : Nat) (surface : Option Nat) (time : Nat) (s : State) :
+    Option State :=
+  match (collect (z.running - 1) seen s).free with
   | [] => none
-  | output :: free => some { s with running := s.running ++ [⟨tick, surface, output⟩], free }
+  | output :: free => some { s with
+      running := (collect (z.running - 1) seen s).running ++ [⟨tick, surface, output⟩]
+      free
+      sent := s.sent ++ [time] }
+
+/-- Starts the picture that waits, if there is one. -/
+def start (z : Sizes) (tick seen : Nat) (s : State) : Option State :=
+  match s.waiting with
+  | none => some s
+  | some (surface, time) => submit z tick seen (some surface) time { s with waiting := none }
 
 def freeSurface (surfaces : Nat) (s : State) : Option Nat :=
   (List.range surfaces).find? fun i => s.last ≠ some i ∧ ∀ f ∈ s.running, f.surface ≠ some i
 
-/-- One tick. `none` if no surface or no buffer is free. -/
-def step (z : Sizes) (tick seen : Nat) (s : State) : Event → Option State
-  | .idle => some s
-  | .new => do
-    let i ← freeSurface z.surfaces s
-    let s ← submit tick (some i) (collect (z.running - 1) seen s)
-    some { s with last := some i }
-  | .again =>
-    if s.last = none then some s else submit tick s.last (collect (z.running - 1) seen s)
-  | .direct => (submit tick none (collect (z.running - 1) seen s)).map (collect 0 0)
+/-- The picture before starts, and this one waits. After a direct one it does not. The program may
+look twice for finished frames. -/
+def encode (z : Sizes) (tick : Nat) (seen : Nat × Nat) (surface : Nat) (s : State) : Option State :=
+  (start z tick seen.1 s).bind fun m =>
+    let next := { m with waiting := some (surface, tick), last := some surface, direct := false }
+    if m.direct then start z tick seen.2 next else some next
 
-/-- Ticks one after the other, from `tick` on. Each has an event and a number of frames that the
+/-- One tick. `none` if no surface or no buffer is free. -/
+def step (z : Sizes) (tick : Nat) (seen : Nat × Nat) (s : State) : Event → Option State
+  | .idle => some s
+  | .new => (freeSurface z.surfaces s).bind fun i => encode z tick seen i s
+  | .again =>
+    match s.last with
+    | none => some s
+    | some i => encode z tick seen i s
+  | .direct =>
+    (start z tick seen.1 s).bind fun m =>
+      (submit z tick seen.2 none tick m).map fun n => collect 0 0 { n with direct := true }
+
+/-- Ticks one after the other, from `tick` on. Each has an event and the numbers of frames that the
 program finds finished. -/
-def run (z : Sizes) : Nat → State → List (Event × Nat) → Option State
+def run (z : Sizes) : Nat → State → List (Event × Nat × Nat) → Option State
   | _, s, [] => some s
   | tick, s, (e, seen) :: rest => (step z tick seen s e).bind fun s => run z (tick + 1) s rest
 
-def start (z : Sizes) : State := ⟨[], List.range z.outputs, none⟩
+/-- The end of the recording. -/
+def flush (z : Sizes) (tick seen : Nat) (s : State) : Option State :=
+  (start z tick seen s).map (collect 0 0)
+
+def initial (z : Sizes) : State := ⟨[], List.range z.outputs, none, none, false, []⟩
 
 /-! ## The buffers -/
 
@@ -115,8 +148,9 @@ theorem perm_collect (left seen : Nat) (s : State) :
   refine List.Perm.append_right _ ?_
   exact List.perm_append_comm.trans ((List.reverse_perm _).append_right _)
 
-theorem perm_submit {tick : Nat} {surface : Option Nat} {s s' : State}
-    (h : submit tick surface s = some s') : s'.buffers.Perm s.buffers := by
+theorem perm_submit {z : Sizes} {tick seen time : Nat} {surface : Option Nat} {s s' : State}
+    (h : submit z tick seen surface time s = some s') : s'.buffers.Perm s.buffers := by
+  refine List.Perm.trans ?_ (perm_collect (z.running - 1) seen s)
   unfold submit at h
   split at h
   · contradiction
@@ -125,25 +159,41 @@ theorem perm_submit {tick : Nat} {surface : Option Nat} {s s' : State}
     subst h
     simp [State.buffers, e]
 
-theorem perm_step {z : Sizes} {tick seen : Nat} {s s' : State} {e : Event}
+theorem perm_start {z : Sizes} {tick seen : Nat} {s s' : State}
+    (h : start z tick seen s = some s') : s'.buffers.Perm s.buffers := by
+  unfold start at h
+  split at h
+  · simp only [Option.some.injEq] at h; exact h ▸ .refl _
+  · have := perm_submit h; exact this
+
+theorem perm_encode {z : Sizes} {tick surface : Nat} {seen : Nat × Nat} {s s' : State}
+    (h : encode z tick seen surface s = some s') : s'.buffers.Perm s.buffers := by
+  simp only [encode, Option.bind_eq_some_iff] at h
+  obtain ⟨m, h1, h2⟩ := h
+  refine List.Perm.trans ?_ (perm_start h1)
+  split at h2
+  · have := perm_start h2; exact this
+  · simp only [Option.some.injEq] at h2; exact h2 ▸ .refl _
+
+theorem perm_step {z : Sizes} {tick : Nat} {seen : Nat × Nat} {s s' : State} {e : Event}
     (h : step z tick seen s e = some s') : s'.buffers.Perm s.buffers := by
   cases e with
   | idle => simp only [step, Option.some.injEq] at h; exact h ▸ .refl _
   | new =>
-    simp only [step, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.some.injEq] at h
-    obtain ⟨i, _, m, h, rfl⟩ := h
-    exact (perm_submit h).trans (perm_collect _ _ _)
+    simp only [step, Option.bind_eq_some_iff] at h
+    obtain ⟨_, _, h⟩ := h
+    exact perm_encode h
   | again =>
     simp only [step] at h
     split at h
     · simp only [Option.some.injEq] at h; exact h ▸ .refl _
-    · exact (perm_submit h).trans (perm_collect _ _ _)
+    · exact perm_encode h
   | direct =>
-    simp only [step, Option.map_eq_some_iff] at h
-    obtain ⟨m, h, rfl⟩ := h
-    exact (perm_collect _ _ _).trans ((perm_submit h).trans (perm_collect _ _ _))
+    simp only [step, Option.bind_eq_some_iff, Option.map_eq_some_iff] at h
+    obtain ⟨m, h1, n, h2, rfl⟩ := h
+    exact (perm_collect _ _ _).trans ((perm_submit h2).trans (perm_start h1))
 
-theorem perm_run {z : Sizes} {events : List (Event × Nat)} {tick : Nat} {a s : State}
+theorem perm_run {z : Sizes} {events : List (Event × Nat × Nat)} {tick : Nat} {a s : State}
     (h : run z tick a events = some s) : s.buffers.Perm a.buffers := by
   induction events generalizing tick a with
   | nil => simp only [run, Option.some.injEq] at h; exact h ▸ .refl _
@@ -154,63 +204,227 @@ theorem perm_run {z : Sizes} {events : List (Event × Nat)} {tick : Nat} {a s : 
 
 /-- **Every buffer is either free or belongs to one frame at the card.** So the program never hands
 over a buffer that is still written or read. -/
-theorem buffers_apart {z : Sizes} {events : List (Event × Nat)} {s : State}
-    (h : run z 0 (start z) events = some s) : s.buffers.Perm (List.range z.outputs) := by
-  simpa [start, State.buffers] using perm_run h
+theorem buffers_apart {z : Sizes} {events : List (Event × Nat × Nat)} {s : State}
+    (h : run z 0 (initial z) events = some s) : s.buffers.Perm (List.range z.outputs) := by
+  simpa [initial, State.buffers] using perm_run h
+
+/-! ## The order of the pictures -/
+
+/-- All pictures so far: those that the card was given, and the one that waits. -/
+def State.pictures (s : State) : List Nat := s.sent ++ s.waiting.toList.map (·.2)
+
+theorem submit_keeps {z : Sizes} {tick seen time : Nat} {surface : Option Nat} {s s' : State}
+    (h : submit z tick seen surface time s = some s') :
+    s'.sent = s.sent ++ [time] ∧ s'.waiting = s.waiting ∧ s'.last = s.last ∧
+      s'.direct = s.direct := by
+  unfold submit at h
+  split at h
+  · contradiction
+  · simp only [Option.some.injEq] at h
+    subst h
+    exact ⟨rfl, rfl, rfl, rfl⟩
+
+theorem start_keeps {z : Sizes} {tick seen : Nat} {s s' : State}
+    (h : start z tick seen s = some s') :
+    s'.sent = s.pictures ∧ s'.waiting = none ∧ s'.last = s.last ∧ s'.direct = s.direct := by
+  unfold start at h
+  split at h
+  · next e =>
+    simp only [Option.some.injEq] at h
+    subst h
+    simp [State.pictures, e]
+  · next e =>
+    have := submit_keeps h
+    simp [State.pictures, e, this]
+
+theorem encode_keeps {z : Sizes} {tick surface : Nat} {seen : Nat × Nat} {s s' : State}
+    (h : encode z tick seen surface s = some s') :
+    s'.pictures = s.pictures ++ [tick] ∧ s'.last = some surface ∧
+      (s.direct = true → s'.waiting = none) := by
+  simp only [encode, Option.bind_eq_some_iff] at h
+  obtain ⟨m, h1, h2⟩ := h
+  have ⟨sent, _, _, same⟩ := start_keeps h1
+  split at h2
+  · have ⟨a, b, c, _⟩ := start_keeps h2
+    exact ⟨by simp [State.pictures, a, b, sent], c, fun _ => b⟩
+  · next no =>
+    simp only [Option.some.injEq] at h2
+    subst h2
+    exact ⟨by simp [State.pictures, sent], rfl, fun yes => absurd (same.trans yes) no⟩
+
+/-- The ticks that have a picture. Before the first one there is nothing to repeat. -/
+def asked (before : Bool) (tick : Nat) : List Event → List Nat
+  | [] => []
+  | .idle :: rest => asked before (tick + 1) rest
+  | .new :: rest => tick :: asked true (tick + 1) rest
+  | .again :: rest => (if before then [tick] else []) ++ asked before (tick + 1) rest
+  | .direct :: rest => tick :: asked before (tick + 1) rest
+
+theorem run_keeps {z : Sizes} {events : List (Event × Nat × Nat)} {tick : Nat} {a s : State}
+    (h : run z tick a events = some s) :
+    s.pictures = a.pictures ++ asked a.last.isSome tick (events.map (·.1)) := by
+  induction events generalizing tick a with
+  | nil => simp only [run, Option.some.injEq] at h; simp [h, asked]
+  | cons e rest ih =>
+    obtain ⟨e, seen⟩ := e
+    simp only [run, Option.bind_eq_some_iff] at h
+    obtain ⟨b, h1, h2⟩ := h
+    rw [ih h2]
+    cases e with
+    | idle => simp only [step, Option.some.injEq] at h1; simp [h1, asked]
+    | new =>
+      simp only [step, Option.bind_eq_some_iff] at h1
+      obtain ⟨_, _, h1⟩ := h1
+      have ⟨a, c, _⟩ := encode_keeps h1
+      simp [a, c, asked]
+    | again =>
+      simp only [step] at h1
+      split at h1
+      · next none_ => simp only [Option.some.injEq] at h1; subst h1; simp [asked, none_]
+      · next i some_ =>
+        have ⟨a, c, _⟩ := encode_keeps h1
+        simp [a, c, asked, some_]
+    | direct =>
+      simp only [step, Option.bind_eq_some_iff, Option.map_eq_some_iff] at h1
+      obtain ⟨m, h1, n, h3, rfl⟩ := h1
+      have ⟨a, b, c, _⟩ := start_keeps h1
+      have ⟨d, e, f, _⟩ := submit_keeps h3
+      simp [State.pictures, collect, asked, a, b, c, d, e, f]
+
+/-- **Every picture reaches the card once and in order**, except for the last one, which may still
+wait. -/
+theorem in_order {z : Sizes} {events : List (Event × Nat × Nat)} {s : State}
+    (h : run z 0 (initial z) events = some s) :
+    s.pictures = asked false 0 (events.map (·.1)) := by
+  simpa [initial, State.pictures] using run_keeps h
+
+/-- **At the end the card gets that one too**, and nothing stays there. -/
+theorem flush_sends_all {z : Sizes} {tick seen : Nat} {s s' : State}
+    (h : flush z tick seen s = some s') :
+    s'.sent = s.pictures ∧ s'.waiting = none ∧ s'.running = [] := by
+  simp only [flush, Option.map_eq_some_iff] at h
+  obtain ⟨m, h, rfl⟩ := h
+  have ⟨a, b, _⟩ := start_keeps h
+  exact ⟨a, b, by simp [collect]⟩
+
+/-- **After a picture of Windows no frame is at the card**, so Windows can have it back. -/
+theorem direct_leaves_nothing {z : Sizes} {tick : Nat} {seen : Nat × Nat} {s s' : State}
+    (h : step z tick seen s .direct = some s') : s'.running = [] ∧ s'.waiting = none := by
+  simp only [step, Option.bind_eq_some_iff, Option.map_eq_some_iff] at h
+  obtain ⟨m, h1, n, h2, rfl⟩ := h
+  have ⟨_, a, _⟩ := start_keeps h1
+  have ⟨_, b, _⟩ := submit_keeps h2
+  exact ⟨by simp [collect], b.trans a⟩
+
+/-- **A surface right after a picture of Windows does not wait.** If the next picture belongs to
+Windows again, that is the only one that starts in its tick. -/
+theorem starts_at_once {z : Sizes} {tick tick' : Nat} {seen seen' : Nat × Nat} {s m s' : State}
+    (h1 : step z tick seen s .direct = some m) (h2 : step z tick' seen' m .new = some s') :
+    s'.waiting = none := by
+  have direct : m.direct = true := by
+    simp only [step, Option.bind_eq_some_iff, Option.map_eq_some_iff] at h1
+    obtain ⟨_, _, n, _, rfl⟩ := h1
+    rfl
+  simp only [step, Option.bind_eq_some_iff] at h2
+  obtain ⟨_, _, h2⟩ := h2
+  exact (encode_keeps h2).2.2 direct
 
 /-! ## Enough of both -/
 
-/-- What holds before every tick. -/
-structure Good (z : Sizes) (tick : Nat) (s : State) : Prop where
+structure Fits (z : Sizes) (s : State) : Prop where
   few : s.running.length ≤ z.running
   buffers : s.running.length + s.free.length = z.outputs
-  /-- The newest frame at the card is the one that may be repeated. -/
-  newest : ∀ f ∈ s.running.getLast?, f.surface = s.last
-  /-- One frame starts in a tick. -/
-  sorted : s.running.Pairwise (·.tick < ·.tick)
-  before : ∀ f ∈ s.running, f.tick < tick
 
-theorem collect_good {z : Sizes} {tick : Nat} {s : State} (h : Good z tick s) (left seen : Nat) :
-    Good z tick (collect left seen s) ∧ (collect left seen s).running.length ≤ left := by
-  simp only [collect]
-  generalize hn : max seen (s.running.length - left) = n
-  refine ⟨⟨?_, ?_, ?_, ?_, ?_⟩, ?_⟩
-  · have := h.few; simp only [List.length_drop]; omega
-  · have := h.buffers
-    simp only [List.length_drop, List.length_append, List.length_reverse, List.length_map,
+theorem submit_fits {z : Sizes} {s : State} (h : Fits z s) (some_ : 1 ≤ z.running)
+    (outputs : z.running ≤ z.outputs) (tick seen time : Nat) (surface : Option Nat) :
+    ∃ s', submit z tick seen surface time s = some s' ∧ Fits z s' ∧
+      ∃ n output, s'.running = s.running.drop n ++ [⟨tick, surface, output⟩] := by
+  have ⟨few, buffers⟩ := h
+  have room : (collect (z.running - 1) seen s).running.length ≤ z.running - 1 := by
+    simp only [collect, List.length_drop]
+    omega
+  have both : (collect (z.running - 1) seen s).running.length +
+      (collect (z.running - 1) seen s).free.length = z.outputs := by
+    simp only [collect, List.length_drop, List.length_append, List.length_reverse, List.length_map,
       List.length_take]
     omega
-  · intro f hf
-    refine h.newest f ?_
-    simp only [List.getLast?_drop, Option.mem_def] at hf ⊢
-    split at hf
-    · contradiction
-    · exact hf
-  · exact h.sorted.sublist (List.drop_sublist _ _)
-  · exact fun f hf => h.before f (List.mem_of_mem_drop hf)
-  · simp only [List.length_drop]; omega
-
-theorem submit_good {z : Sizes} {tick : Nat} {s : State} (h : Good z tick s)
-    (room : s.running.length < z.running) (outputs : z.running ≤ z.outputs) (surface : Option Nat) :
-    ∃ s', submit tick surface s = some s' ∧ Good z (tick + 1) { s' with last := surface } ∧
-      s'.last = s.last := by
-  have := h.buffers
-  cases e : s.free with
-  | nil => simp [e] at this; omega
+  cases e : (collect (z.running - 1) seen s).free with
+  | nil => simp [e] at both; omega
   | cons output free =>
-    refine ⟨{ s with running := s.running ++ [⟨tick, surface, output⟩], free },
-      by simp [submit, e], ⟨?_, ?_, ?_, ?_, ?_⟩, rfl⟩
-    · simp; omega
-    · simp [e] at this ⊢; omega
-    · simp
-    · refine List.pairwise_append.mpr ⟨h.sorted, by simp, fun f hf g hg => ?_⟩
-      simp only [List.mem_singleton] at hg
-      exact hg ▸ h.before f hf
-    · intro f hf
-      rcases List.mem_append.mp hf with hf | hf
-      · have := h.before f hf; omega
-      · simp only [List.mem_singleton] at hf
-        simp [hf]
+    simp only [e, List.length_cons] at both
+    refine ⟨{ s with
+        running := (collect (z.running - 1) seen s).running ++ [⟨tick, surface, output⟩]
+        free
+        sent := s.sent ++ [time] }, by simp only [submit, e], ⟨?_, ?_⟩, _, output, rfl⟩
+    · simp only [List.length_append, List.length_singleton]; omega
+    · simp only [List.length_append, List.length_singleton]; omega
+
+theorem start_fits {z : Sizes} {s : State} (h : Fits z s) (some_ : 1 ≤ z.running)
+    (outputs : z.running ≤ z.outputs) (tick seen : Nat) :
+    ∃ s', start z tick seen s = some s' ∧ Fits z s' ∧
+      (s'.running = s.running ∨
+        ∃ n surface output, s'.running = s.running.drop n ++ [⟨tick, surface, output⟩]) := by
+  cases e : s.waiting with
+  | none => exact ⟨s, by simp [start, e], h, .inl rfl⟩
+  | some w =>
+    obtain ⟨s', a, b, n, output, c⟩ :=
+      submit_fits (s := { s with waiting := none }) ⟨h.few, h.buffers⟩ some_ outputs tick seen w.2
+        (some w.1)
+    exact ⟨s', by simp [start, e, a], b, .inr ⟨n, _, output, c⟩⟩
+
+/-- One frame at most starts in a tick, and all started before `tick`. -/
+def Apart (tick : Nat) (l : List Frame) : Prop :=
+  l.Pairwise (·.tick < ·.tick) ∧ ∀ f ∈ l, f.tick < tick
+
+theorem apart_later {tick : Nat} {l : List Frame} (h : Apart tick l) : Apart (tick + 1) l :=
+  ⟨h.1, fun f hf => Nat.lt_succ_of_lt (h.2 f hf)⟩
+
+theorem apart_add {tick : Nat} {l : List Frame} (h : Apart tick l) (n : Nat) (surface : Option Nat)
+    (output : Nat) : Apart (tick + 1) (l.drop n ++ [⟨tick, surface, output⟩]) := by
+  refine ⟨List.pairwise_append.mpr ⟨h.1.sublist (List.drop_sublist _ _), by simp, ?_⟩, ?_⟩
+  · intro f hf g hg
+    simp only [List.mem_singleton] at hg
+    exact hg ▸ h.2 f (List.mem_of_mem_drop hf)
+  · intro f hf
+    rcases List.mem_append.mp hf with hf | hf
+    · exact Nat.lt_succ_of_lt (h.2 f (List.mem_of_mem_drop hf))
+    · simp only [List.mem_singleton] at hf
+      simp [hf]
+
+/-- What holds before every tick. -/
+structure Good (z : Sizes) (tick : Nat) (s : State) : Prop where
+  fits : Fits z s
+  apart : Apart tick s.running
+  /-- What waits is the last picture. -/
+  tied : ∀ w ∈ s.waiting, s.last = some w.1
+  /-- A picture of Windows leaves nothing behind. -/
+  alone : s.direct = true → s.running = [] ∧ s.waiting = none
+
+theorem good_encode {z : Sizes} {tick : Nat} {s : State} (h : Good z tick s)
+    (some_ : 1 ≤ z.running) (outputs : z.running ≤ z.outputs) (seen : Nat × Nat) (surface : Nat) :
+    ∃ s', encode z tick seen surface s = some s' ∧ Good z (tick + 1) s' := by
+  obtain ⟨m, e1, fits, running⟩ := start_fits h.fits some_ outputs tick seen.1
+  have ⟨_, _, _, same⟩ := start_keeps e1
+  cases direct : m.direct with
+  | false =>
+    refine ⟨{ m with waiting := some (surface, tick), last := some surface, direct := false },
+      by simp [encode, e1, direct], ⟨fits.few, fits.buffers⟩, ?_, by simp, by simp⟩
+    rcases running with e | ⟨n, i, output, e⟩
+    · simp only [e]; exact apart_later h.apart
+    · simp only [e]; exact apart_add h.apart n i output
+  | true =>
+    have ⟨empty, none_⟩ := h.alone (same.symm.trans direct)
+    have e : m = s := by simpa [start, none_] using e1.symm
+    subst e
+    obtain ⟨s', e2, fits', running'⟩ :=
+      start_fits (s := { m with waiting := some (surface, tick), last := some surface, direct := false })
+        ⟨fits.few, fits.buffers⟩ some_ outputs tick seen.2
+    have ⟨_, nothing, _, no⟩ := start_keeps e2
+    refine ⟨s', by simp only [encode, e1, Option.bind_some, direct, ite_true, e2], fits', ?_,
+      by simp [nothing], by simp [no]⟩
+    rcases running' with e | ⟨n, i, output, e⟩
+    · simp only [e]; exact apart_later h.apart
+    · simp only [e]; exact apart_add h.apart n i output
 
 /-- Fewer than `n` numbers leave one of the first `n` out. -/
 theorem one_is_free {n : Nat} {used : List Nat} (few : used.length < n) :
@@ -222,55 +436,52 @@ theorem one_is_free {n : Nat} {used : List Nat} (few : used.length < n) :
   rw [List.length_range] at this
   omega
 
-theorem surface_there {z : Sizes} {tick : Nat} {s : State} (h : Good z tick s)
-    (some_ : 1 ≤ z.running) (surfaces : z.running < z.surfaces) :
-    ∃ i, freeSurface z.surfaces s = some i := by
-  have used : ∃ used : List Nat, used.length ≤ z.running ∧
-      ∀ i, i ∉ used → s.last ≠ some i ∧ ∀ f ∈ s.running, f.surface ≠ some i := by
-    by_cases empty : s.running = []
-    · refine ⟨s.last.toList, ?_, fun i hi => ⟨fun e => hi (by simp [e]), by simp [empty]⟩⟩
-      cases s.last <;> simp <;> omega
-    · refine ⟨s.running.filterMap (·.surface), ?_, fun i hi => ⟨fun e => hi ?_, fun f hf e => hi ?_⟩⟩
-      · exact Nat.le_trans (List.length_filterMap_le _ _) h.few
-      · have hf := List.getLast?_eq_some_getLast empty
-        refine List.mem_filterMap.mpr ⟨_, List.getLast_mem empty, ?_⟩
-        rw [h.newest _ (by simp [hf]), e]
-      · exact List.mem_filterMap.mpr ⟨f, hf, e⟩
-  obtain ⟨used, few, free⟩ := used
-  obtain ⟨i, hi, out⟩ := one_is_free (n := z.surfaces) (used := used) (by omega)
+theorem surface_there {z : Sizes} {s : State} (few : s.running.length ≤ z.running)
+    (surfaces : z.running + 1 < z.surfaces) : ∃ i, freeSurface z.surfaces s = some i := by
+  have short : (s.last.toList ++ s.running.filterMap (·.surface)).length < z.surfaces := by
+    have := List.length_filterMap_le (·.surface) s.running
+    have : s.last.toList.length ≤ 1 := by cases s.last <;> simp
+    rw [List.length_append]
+    omega
+  obtain ⟨i, hi, out⟩ := one_is_free short
   refine Option.isSome_iff_exists.mp ?_
   simp only [freeSurface, List.find?_isSome, List.mem_range, decide_eq_true_eq]
-  exact ⟨i, hi, free i out⟩
+  refine ⟨i, hi, fun e => out ?_, fun f hf e => out ?_⟩
+  · exact List.mem_append_left _ (by simp [e])
+  · exact List.mem_append_right _ (List.mem_filterMap.mpr ⟨f, hf, e⟩)
 
 theorem good_step {z : Sizes} {tick : Nat} {s : State} (h : Good z tick s)
-    (some_ : 1 ≤ z.running) (outputs : z.running ≤ z.outputs) (surfaces : z.running < z.surfaces)
-    (seen : Nat) (e : Event) : ∃ s', step z tick seen s e = some s' ∧ Good z (tick + 1) s' := by
-  have ⟨left, room⟩ := collect_good h (z.running - 1) seen
-  have later (h : Good z tick s) : Good z (tick + 1) s :=
-    ⟨h.few, h.buffers, h.newest, h.sorted, fun f hf => by have := h.before f hf; omega⟩
+    (some_ : 1 ≤ z.running) (outputs : z.running ≤ z.outputs)
+    (surfaces : z.running + 1 < z.surfaces) (seen : Nat × Nat) (e : Event) :
+    ∃ s', step z tick seen s e = some s' ∧ Good z (tick + 1) s' := by
+  have later : Good z (tick + 1) s := ⟨h.fits, apart_later h.apart, h.tied, h.alone⟩
   cases e with
-  | idle => exact ⟨s, rfl, later h⟩
+  | idle => exact ⟨s, rfl, later⟩
   | new =>
-    obtain ⟨i, hi⟩ := surface_there h some_ surfaces
-    obtain ⟨s', e, good, _⟩ := submit_good left (by omega) outputs (some i)
-    exact ⟨_, by simp [step, hi, e], good⟩
+    obtain ⟨i, hi⟩ := surface_there h.fits.few surfaces
+    obtain ⟨s', e, good⟩ := good_encode h some_ outputs seen i
+    exact ⟨s', by simp [step, hi, e], good⟩
   | again =>
-    by_cases none_ : s.last = none
-    · exact ⟨s, by simp [step, none_], later h⟩
-    · obtain ⟨s', e, good, same⟩ := submit_good left (by omega) outputs s.last
-      refine ⟨s', by simp [step, none_, e], ?_⟩
-      have : { s' with last := s.last } = s' := by rw [← show s'.last = s.last from same]
-      exact this ▸ good
+    cases last : s.last with
+    | none => exact ⟨s, by simp [step, last], later⟩
+    | some i =>
+      obtain ⟨s', e, good⟩ := good_encode h some_ outputs seen i
+      exact ⟨s', by simp [step, last, e], good⟩
   | direct =>
-    obtain ⟨s', e, good, _⟩ := submit_good left (by omega) outputs none
-    refine ⟨collect 0 0 s', by simp [step, e], ?_⟩
-    have ⟨after, nothing⟩ := collect_good good 0 0
-    have none_ : (collect 0 0 s').running = [] := List.length_eq_zero_iff.mp (Nat.le_zero.mp nothing)
-    exact ⟨after.few, after.buffers, by simp [none_], after.sorted, after.before⟩
+    obtain ⟨m, e1, fits, _⟩ := start_fits h.fits some_ outputs tick seen.1
+    obtain ⟨n, e2, ⟨_, buffers⟩, _⟩ := submit_fits fits some_ outputs tick seen.2 tick none
+    have done : step z tick seen s .direct = some (collect 0 0 { n with direct := true }) := by
+      simp [step, e1, e2]
+    have ⟨empty, nothing⟩ := direct_leaves_nothing done
+    refine ⟨_, done, ⟨by simp [empty], ?_⟩, by simp [empty, Apart], by simp [nothing],
+      fun _ => ⟨empty, nothing⟩⟩
+    simp only [collect, List.length_drop, List.length_append, List.length_reverse, List.length_map,
+      List.length_take]
+    omega
 
 theorem good_run {z : Sizes} (some_ : 1 ≤ z.running) (outputs : z.running ≤ z.outputs)
-    (surfaces : z.running < z.surfaces) (events : List (Event × Nat)) {tick : Nat} {s : State}
-    (h : Good z tick s) :
+    (surfaces : z.running + 1 < z.surfaces) (events : List (Event × Nat × Nat)) {tick : Nat}
+    {s : State} (h : Good z tick s) :
     ∃ s', run z tick s events = some s' ∧ Good z (tick + events.length) s' := by
   induction events generalizing tick s with
   | nil => exact ⟨s, rfl, h⟩
@@ -281,44 +492,43 @@ theorem good_run {z : Sizes} (some_ : 1 ≤ z.running) (outputs : z.running ≤ 
     rw [List.length_cons, show tick + (rest.length + 1) = tick + 1 + rest.length by omega]
     exact h
 
-theorem good_start (z : Sizes) : Good z 0 (start z) :=
-  ⟨by simp [start], by simp [start], by simp [start], by simp [start], by simp [start]⟩
+theorem good_initial (z : Sizes) : Good z 0 (initial z) :=
+  ⟨⟨by simp [initial], by simp [initial]⟩, by simp [initial, Apart], by simp [initial],
+    by simp [initial]⟩
 
 /-- **There is always a free surface and a free buffer**, and never too many frames at the card. -/
 theorem never_fails {z : Sizes} (some_ : 1 ≤ z.running) (outputs : z.running ≤ z.outputs)
-    (surfaces : z.running < z.surfaces) (events : List (Event × Nat)) :
-    ∃ s, run z 0 (start z) events = some s ∧ s.running.length ≤ z.running := by
-  obtain ⟨s, e, h⟩ := good_run some_ outputs surfaces events (good_start z)
-  exact ⟨s, e, h.few⟩
+    (surfaces : z.running + 1 < z.surfaces) (events : List (Event × Nat × Nat)) :
+    ∃ s, run z 0 (initial z) events = some s ∧ s.running.length ≤ z.running := by
+  obtain ⟨s, e, h⟩ := good_run some_ outputs surfaces events (good_initial z)
+  exact ⟨s, e, h.fits.few⟩
 
-/-- **The surface for a new picture is not in use**: the card does not read it, and it is not the
-one that may be repeated. -/
-theorem surface_is_free {surfaces i : Nat} {s : State} (h : freeSurface surfaces s = some i) :
-    i < surfaces ∧ s.last ≠ some i ∧ ∀ f ∈ s.running, f.surface ≠ some i := by
-  have inside := List.mem_range.mp (List.mem_of_find?_eq_some h)
-  have free := List.find?_some h
+/-- **The surface for a new picture is not in use**: the card does not read it, no picture waits in
+it, and it is not the one that may be repeated. -/
+theorem surface_is_free {z : Sizes} (some_ : 1 ≤ z.running) (outputs : z.running ≤ z.outputs)
+    (surfaces : z.running + 1 < z.surfaces) {events : List (Event × Nat × Nat)} {s : State}
+    (h : run z 0 (initial z) events = some s) {i : Nat} (free : freeSurface z.surfaces s = some i) :
+    i < z.surfaces ∧ s.last ≠ some i ∧ (∀ w ∈ s.waiting, w.1 ≠ i) ∧
+      ∀ f ∈ s.running, f.surface ≠ some i := by
+  obtain ⟨s', e, good⟩ := good_run some_ outputs surfaces events (good_initial z)
+  obtain rfl : s = s' := Option.some.inj (h.symm.trans e)
+  have inside := List.mem_range.mp (List.mem_of_find?_eq_some free)
+  have free := List.find?_some free
   simp only [decide_eq_true_eq] at free
-  exact ⟨inside, free⟩
-
-/-- **After a picture of Windows no frame is at the card**, so Windows can have it back. -/
-theorem direct_leaves_nothing {z : Sizes} {tick seen : Nat} {s s' : State}
-    (h : step z tick seen s .direct = some s') : s'.running = [] := by
-  simp only [step, Option.map_eq_some_iff] at h
-  obtain ⟨m, _, rfl⟩ := h
-  simp [collect]
+  exact ⟨inside, free.1, fun w hw e => free.1 (e ▸ good.tied w hw), free.2⟩
 
 /-- Frames that started in different ticks before `tick`, `n` of them, are not all young. -/
-theorem oldest {l : List Frame} {tick : Nat} (sorted : l.Pairwise (·.tick < ·.tick))
-    (before : ∀ f ∈ l, f.tick < tick) : ∀ f ∈ l.head?, f.tick + l.length ≤ tick := by
+theorem oldest {l : List Frame} {tick : Nat} (h : Apart tick l) :
+    ∀ f ∈ l.head?, f.tick + l.length ≤ tick := by
   induction l with
   | nil => simp
   | cons f l ih =>
-    have ⟨first, sorted⟩ := List.pairwise_cons.mp sorted
+    have ⟨first, sorted⟩ := List.pairwise_cons.mp h.1
     simp only [List.head?_cons, Option.mem_def, Option.some.injEq, forall_eq', List.length_cons]
     cases l with
-    | nil => have := before f (by simp); simp; omega
+    | nil => have := h.2 f (by simp); simp; omega
     | cons g l =>
-      have := ih sorted (fun f hf => before f (by simp [hf])) g (by simp)
+      have := ih ⟨sorted, fun f hf => h.2 f (by simp [hf])⟩ g (by simp)
       have := first g (by simp)
       simp only [List.length_cons] at *
       omega
@@ -326,37 +536,40 @@ theorem oldest {l : List Frame} {tick : Nat} (sorted : l.Pairwise (·.tick < ·.
 /-- **The program waits only for a frame that began at least `running` ticks ago.** It has to wait
 if as many frames are at the card as there can be and the oldest is not finished. -/
 theorem waits_only_for_old {z : Sizes} (some_ : 1 ≤ z.running) (outputs : z.running ≤ z.outputs)
-    (surfaces : z.running < z.surfaces) {events : List (Event × Nat)} {s : State}
-    (h : run z 0 (start z) events = some s) (full : z.running ≤ s.running.length) :
+    (surfaces : z.running + 1 < z.surfaces) {events : List (Event × Nat × Nat)} {s : State}
+    (h : run z 0 (initial z) events = some s) (full : z.running ≤ s.running.length) :
     ∀ f ∈ s.running.head?, f.tick + z.running ≤ events.length := by
-  obtain ⟨s', e, good⟩ := good_run some_ outputs surfaces events (good_start z)
+  obtain ⟨s', e, good⟩ := good_run some_ outputs surfaces events (good_initial z)
   obtain rfl : s = s' := Option.some.inj (h.symm.trans e)
   intro f hf
-  have := oldest good.sorted good.before f hf
+  have := oldest good.apart f hf
   omega
 
 /-! ## The encoder -/
 
 /-- `RUNNING`, as many output buffers, and `SURFACES`. -/
-def encoder : Sizes := ⟨2, 2, 3⟩
+def encoder : Sizes := ⟨2, 2, 4⟩
 
-theorem encoder_never_fails (events : List (Event × Nat)) :
-    ∃ s, run encoder 0 (start encoder) events = some s ∧ s.running.length ≤ 2 :=
+theorem encoder_never_fails (events : List (Event × Nat × Nat)) :
+    ∃ s, run encoder 0 (initial encoder) events = some s ∧ s.running.length ≤ 2 :=
   never_fails (by decide) (by decide) (by decide) events
 
 /-- **One buffer or one surface less is not enough**, if the card is slow. -/
 theorem fewest :
-    run { encoder with outputs := 1 } 0 (start { encoder with outputs := 1 })
-      [(.new, 0), (.new, 0)] = none ∧
-    run { encoder with surfaces := 2 } 0 (start { encoder with surfaces := 2 })
-      [(.new, 0), (.new, 0), (.new, 0)] = none := by decide
+    run { encoder with outputs := 1 } 0 (initial { encoder with outputs := 1 })
+      (List.replicate 3 (.new, 0, 0)) = none ∧
+    run { encoder with surfaces := 3 } 0 (initial { encoder with surfaces := 3 })
+      (List.replicate 4 (.new, 0, 0)) = none := by decide
 
 end Latch.Buffers
 
 #print axioms Latch.Buffers.never_fails
 #print axioms Latch.Buffers.buffers_apart
 #print axioms Latch.Buffers.surface_is_free
+#print axioms Latch.Buffers.in_order
+#print axioms Latch.Buffers.flush_sends_all
 #print axioms Latch.Buffers.direct_leaves_nothing
+#print axioms Latch.Buffers.starts_at_once
 #print axioms Latch.Buffers.waits_only_for_old
 #print axioms Latch.Buffers.encoder_never_fails
 #print axioms Latch.Buffers.fewest
