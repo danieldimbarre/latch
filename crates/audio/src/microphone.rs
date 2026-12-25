@@ -242,7 +242,8 @@ impl Seam {
         const RATE: i64 = SAMPLE_RATE as i64;
         let mut known = 0;
         if self.open {
-            let since = (self.end - at) * RATE / 10_000_000;
+            // The first stream of all follows a gap as long as Windows is running.
+            let since = (self.end - at).saturating_mul(RATE) / 10_000_000;
             known = since.clamp(0, frames.len() as i64) as usize;
             self.open = known == frames.len();
         }
@@ -329,6 +330,10 @@ mod tests {
         // Later packets pass as they are, even if their time stamps jitter.
         let (at, frames) = seam.pass(5_000_000, &packets[7]);
         assert_eq!((at, frames.len()), (5_000_000, 480));
+        // Nothing is known at the start, even if Windows runs for a year.
+        let year = 365 * 86_400 * 10_000_000;
+        let mut seam = Seam { open: true, ..Seam::default() };
+        assert_eq!(seam.pass(year, &packets[0]).1.len(), 480);
     }
 
     /// Prints times and levels only. Nothing is kept.
