@@ -27,6 +27,8 @@ use crate::{
 pub struct Duplication {
     device: ID3D11Device,
     duplication: IDXGIOutputDuplication,
+    /// Quarter turns until the picture stands upright.
+    turns: i32,
     processor: Processor,
     /// Makes a processor for pictures of another size.
     adapt: Box<dyn Fn((u32, u32)) -> windows::core::Result<Processor>>,
@@ -58,6 +60,26 @@ impl Drop for Held {
     }
 }
 
+/// Asks Windows for the pictures of a monitor. Then by how many quarter turns
+/// they have to be turned.
+fn open(target: &Target) -> Result<(IDXGIOutputDuplication, i32), Error> {
+    // SAFETY: the output belongs to the adapter of the device.
+    let duplication = unsafe {
+        let output: IDXGIOutput5 = target.output.cast()?;
+        // Asking for eight bit makes Windows convert HDR desktops.
+        output.DuplicateOutput1(&target.device, 0, &[DXGI_FORMAT_B8G8R8A8_UNORM])?
+    };
+    // The picture of a rotated monitor arrives as the panel scans it, but the
+    // cursor in the coordinates of the desktop.
+    let turns = match unsafe { duplication.GetDesc() }.Rotation {
+        DXGI_MODE_ROTATION_ROTATE90 => 1,
+        DXGI_MODE_ROTATION_ROTATE180 => 2,
+        DXGI_MODE_ROTATION_ROTATE270 => 3,
+        _ => 0,
+    };
+    Ok((duplication, turns))
+}
+
 impl Duplication {
     /// Starts capturing into `surfaces`, all of size `to`.
     pub fn new(
@@ -67,20 +89,7 @@ impl Duplication {
         surfaces: &[ID3D11Texture2D],
         cursor: bool,
     ) -> Result<Self, Error> {
-        // SAFETY: the output belongs to the adapter of the device.
-        let duplication = unsafe {
-            let output: IDXGIOutput5 = target.output.cast()?;
-            // Asking for eight bit makes Windows convert HDR desktops.
-            output.DuplicateOutput1(&target.device, 0, &[DXGI_FORMAT_B8G8R8A8_UNORM])?
-        };
-        // The picture of a rotated monitor arrives as the panel scans it, but
-        // the cursor in the coordinates of the desktop.
-        let turns = match unsafe { duplication.GetDesc() }.Rotation {
-            DXGI_MODE_ROTATION_ROTATE90 => 1,
-            DXGI_MODE_ROTATION_ROTATE180 => 2,
-            DXGI_MODE_ROTATION_ROTATE270 => 3,
-            _ => 0,
-        };
+        let (duplication, turns) = open(target)?;
         let (device, context) = (target.device.clone(), target.context.clone());
         let overlay = if cursor { Overlay::new(&device, &context, surfaces).ok() } else { None };
         let surfaces = surfaces.to_vec();
@@ -90,12 +99,27 @@ impl Duplication {
         Ok(Self {
             device: target.device.clone(),
             duplication,
+            turns,
             processor: adapt(turned((target.monitor.width, target.monitor.height), turns))?,
             adapt,
             cursor: cursor.then(|| Cursor::new(overlay.is_some())),
             overlay,
             started: false,
         })
+    }
+
+    /// Begins once more, so that Windows hands over the picture on the screen
+    /// again. The rest stays: opening the video processor takes about ten
+    /// milliseconds, and a driver may forget something every time.
+    pub fn again(self, target: &Target) -> Result<Self, Error> {
+        // There can only be one at a time.
+        drop(self.duplication);
+        let (duplication, turns) = open(target)?;
+        if turns != self.turns {
+            return Err(Error::Interrupted);
+        }
+        let cursor = self.cursor.map(|_| Cursor::new(self.overlay.is_some()));
+        Ok(Self { duplication, cursor, started: false, ..self })
     }
 
     /// Whether the first picture has arrived. That takes about two frames, even if
@@ -220,24 +244,38 @@ mod tests {
             }
             let surface = texture(&target.device, size, BGRA, TARGET, None).unwrap();
             let surfaces = std::slice::from_ref(&surface);
+            let begun = Instant::now();
             let mut capture = Duplication::new(&target, size, false, surfaces, true).unwrap();
-            let opened = Instant::now();
-            assert!(!capture.started());
-            loop {
-                assert!(opened.elapsed() < Duration::from_secs(2), "no picture");
-                if let Some(picture) = capture.next(Duration::from_millis(100)).unwrap() {
-                    assert!(picture.source.processor.same);
-                    picture.convert(0).unwrap();
-                    break;
+            for more in [true, false] {
+                let opened = Instant::now();
+                assert!(!capture.started());
+                loop {
+                    assert!(opened.elapsed() < Duration::from_secs(2), "no picture");
+                    if let Some(picture) = capture.next(Duration::from_millis(100)).unwrap() {
+                        assert!(picture.source.processor.same);
+                        picture.convert(0).unwrap();
+                        break;
+                    }
+                }
+                println!("the first picture took {:.1?}", opened.elapsed());
+                assert!(capture.started());
+                let points = (0..64).map(|i| {
+                    let at = |size: u32, n: u32| (size / 16 + size / 8 * n) as usize;
+                    pixel(&target, &surface, at(size.0, i % 8), at(size.1, i / 8))
+                });
+                assert!(points.into_iter().any(|p| p != [0; 3]), "a black picture");
+                if more {
+                    let black = [0; 4].repeat((size.0 * size.1) as usize);
+                    unsafe {
+                        let black = black.as_ptr().cast();
+                        target.context.UpdateSubresource(&surface, 0, None, black, size.0 * 4, 0);
+                    }
+                    let start = Instant::now();
+                    capture = capture.again(&target).unwrap();
+                    println!("again after {:.1?}", start.elapsed());
                 }
             }
-            println!("the first picture took {:.1?}", opened.elapsed());
-            assert!(capture.started());
-            let points = (0..64).map(|i| {
-                let at = |size: u32, n: u32| (size / 16 + size / 8 * n) as usize;
-                pixel(&target, &surface, at(size.0, i % 8), at(size.1, i / 8))
-            });
-            assert!(points.into_iter().any(|p| p != [0; 3]), "a black picture");
+            println!("both took {:.1?}", begun.elapsed());
         }
     }
 }

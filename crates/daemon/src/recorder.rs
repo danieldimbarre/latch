@@ -899,7 +899,8 @@ impl<'a> VideoThread<'a> {
             match still(now - sent, gone, ready, may_skip) {
                 Still::Wait => {}
                 Still::Fetch => {
-                    (capture, retry, lost) = (None, Instant::now(), Instant::now());
+                    capture = capture.take().and_then(|old| old.again(target).ok());
+                    (retry, lost) = (Instant::now(), Instant::now());
                     self.direct.interrupt();
                 }
                 Still::Repeat => {
