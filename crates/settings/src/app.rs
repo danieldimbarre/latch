@@ -58,15 +58,15 @@ pub enum Link {
 pub struct App {
     client: Client,
     pub link: Link,
-    /// What the controls edit. Changes that cost nothing reach the daemon at
-    /// once, the others with "Aplicar".
+    /// What the controls edit. Changes that need no new recording reach the
+    /// daemon at once, the others wait for the Apply button.
     pub draft: Config,
     pub page: Page,
     /// The hotkey that waits for a key press.
     pub capturing: Option<usize>,
     /// The track whose details are open.
     pub track: Option<usize>,
-    /// When "Encerrar" was clicked for the first time.
+    /// When the quit button was clicked for the first time.
     pub quit_asked: Option<Instant>,
     pub picking: Option<(Folder, Receiver<PathBuf>)>,
     /// The test of this PC, or what it found.
@@ -123,7 +123,8 @@ impl App {
         while let Some(event) = self.client.poll() {
             match event {
                 Event::State(state) => {
-                    // Edits survive a daemon that was restarted meanwhile.
+                    // Keeps edits that are not applied yet, unless the daemon
+                    // was offline.
                     let untouched = match &self.link {
                         Link::Online(old) => self.applying || *old.config == self.draft,
                         _ => true,
@@ -234,9 +235,9 @@ impl App {
         ui.painter().rect_filled(mark, CornerRadius::ZERO, ACCENT);
     }
 
-    /// The bar at the bottom: what happens now or, if something waits for it,
-    /// the button that applies it. Nothing else is at the place of that button,
-    /// because a click that comes late would throw the replay away.
+    /// The bar at the bottom: what happens now or, if changes wait, the button
+    /// that applies them. Nothing else to click is ever at the place of that
+    /// button, so that a late click cannot hit it and erase the replay.
     fn bar(&mut self, ui: &mut Ui) {
         let Link::Online(state) = &self.link else { return };
         let (status, config) = (state.status.clone(), state.config.clone());
@@ -402,7 +403,7 @@ impl eframe::App for App {
         let online = matches!(self.link, Link::Online(_));
         if online {
             let refresh = if self.page == Page::Audio { REFRESH_LEVELS } else { REFRESH };
-            // A minimised or covered window draws nothing and so asks nothing.
+            // A minimised window draws nothing and so asks nothing.
             if !self.waiting && self.asked.elapsed() >= refresh {
                 self.asked = Instant::now();
                 self.waiting = true;

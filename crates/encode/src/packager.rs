@@ -8,9 +8,10 @@ use latch_mux::bitstream;
 
 use crate::{Encoded, Settings, Sink};
 
+/// Time from one key frame to the next.
 pub const GOP_SECONDS: u32 = 2;
-/// How many places a frame can move between decoding and showing. The middle of
-/// three B-frames is decoded first and the others refer to it.
+/// A frame can be decoded up to this many places later than it is shown. The
+/// first of three B-frames needs the middle one, which needs the next P-frame.
 const REORDER: i64 = 2;
 
 pub struct Packager {
@@ -23,7 +24,7 @@ pub struct Packager {
     /// Decode times of the packets to come, unused for AV1. Drivers derive them
     /// from the frame rate, which is wrong when frames are skipped.
     decode_times: VecDeque<i64>,
-    /// Frames that the driver still holds, by the time they are shown.
+    /// When each frame that the driver still holds is shown.
     held: Vec<i64>,
     /// When the last key frame that came out is shown.
     last_key: i64,
@@ -78,9 +79,9 @@ impl Packager {
     pub fn deliver(&mut self, unit: &[u8], key: bool, pts: i64, sink: Sink<'_>) {
         self.held.retain(|at| *at != pts);
         if key && self.codec != VideoCodec::Av1 {
-            // Some drivers drop frames without a word. Their decode times would
-            // delay all later packets. Whatever is older than the key frame
-            // before this one will not come any more.
+            // Some drivers drop frames and report no error. A decode time that
+            // stays in the queue makes those of all later packets too early.
+            // Frames older than the previous key frame will not come any more.
             let before = self.held.len();
             self.held.retain(|at| *at > self.last_key);
             let dropped = (before - self.held.len()).min(self.decode_times.len().saturating_sub(1));

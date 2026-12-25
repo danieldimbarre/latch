@@ -58,7 +58,7 @@ const WAKE: u32 = WM_APP + 2;
 pub const SETTINGS_TITLE: PCWSTR = w!("Configurações do Latch");
 /// Seconds of the short replay.
 const SHORT: u32 = 30;
-/// Leaving a game for less than this keeps the recording alive.
+/// Leaving a game for less than this does not stop the recording.
 const LEAVE_MS: u32 = 120_000;
 /// A game may take a while to cover the screen after it got the focus.
 const LOOK_MS: u32 = 3_000;
@@ -81,19 +81,19 @@ enum Event {
 }
 
 thread_local! {
-    /// Filled by the window procedure, emptied by the main loop. The menu runs
-    /// a message loop of its own, so handling messages right away would
+    /// Filled by the callbacks of Windows, emptied by the main loop. The menu
+    /// runs a message loop of its own, so handling messages right away would
     /// re-enter [`App`].
     static EVENTS: RefCell<VecDeque<Event>> = const { RefCell::new(VecDeque::new()) };
-    /// Clips that are being written.
+    /// Save requests that are not finished.
     static SAVING: Cell<u32> = const { Cell::new(0) };
     static TASKBAR_CREATED: u32 = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
 }
 
 fn emit(event: Event) {
     EVENTS.with_borrow_mut(|events| events.push_back(event));
-    // Power broadcasts and changes of the active window arrive inside of
-    // `GetMessageW`, which would keep waiting for a message that was posted.
+    // Power broadcasts and changes of the active window arrive inside
+    // `GetMessageW`, which only returns for a posted message.
     // SAFETY: posts to the calling thread.
     let _ = unsafe {
         PostThreadMessageW(GetCurrentThreadId(), WM_NULL, WPARAM::default(), LPARAM::default())
@@ -184,8 +184,8 @@ pub fn create_window() -> Result<HWND> {
             ..Default::default()
         };
         RegisterClassW(&class);
-        // A message-only window would not receive `TaskbarCreated`, power and
-        // session messages, so this is a normal one that is never shown.
+        // A message-only window does not receive broadcasts such as
+        // `TaskbarCreated`, so this is a normal one that is never shown.
         let window = CreateWindowExW(
             WS_EX_TOOLWINDOW,
             w!("LatchDaemon"),
@@ -215,7 +215,7 @@ pub struct App {
     tray: Tray,
     config: Config,
     path: PathBuf,
-    /// The file is from a newer version and must survive.
+    /// The file is from a newer version and must not be overwritten.
     read_only: bool,
     recorder: Recorder,
     calls: mpsc::Receiver<Call>,
@@ -294,7 +294,7 @@ impl App {
         }
     }
 
-    /// A clip that is being written dies with the process.
+    /// Waits for unfinished clips, because they are lost when the process ends.
     fn finish_saves(&mut self) {
         self.recorder.stop();
         if SAVING.get() > 0 {
@@ -481,9 +481,9 @@ impl App {
             let _ = sender.send(result);
             waker.wake();
         });
-        // The sound answers the key press. A long clip takes many seconds to
-        // write, and without an answer the key gets pressed again. It comes
-        // after the call above, which decides where the clip ends.
+        // The sound confirms the key press. A long clip takes many seconds to
+        // write, and without the sound the user presses again. It comes after
+        // the call above, which sets the end of the clip.
         if self.config.save.sound {
             sound::play(true);
         }

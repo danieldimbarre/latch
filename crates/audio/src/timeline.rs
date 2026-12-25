@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 
 pub type Frame = [f32; 2];
 
-/// Deviations above this are gaps, not clock drift: 20 ms.
+/// Deviations above this are gaps or overlaps, not clock drift: 20 ms.
 const JUMP: i64 = 960;
 /// Drift is corrected once it exceeds 1 ms.
 const TOLERANCE: f32 = 48.0;

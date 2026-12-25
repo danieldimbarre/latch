@@ -1,15 +1,12 @@
 //! NVIDIA encoder on top of NVENC.
 //!
-//! Written for the RTX 4060 Ti, whose eighth generation encoder has AV1. Older
-//! cards work the same way with HEVC and H.264.
-//!
 //! * Everything here runs on the fixed function encoder. Two-pass rate control,
 //!   look-ahead, adaptive quantisation, weighted prediction and RGB input would
 //!   take shader time from the game, so they stay off.
 //! * Constant quantiser, like on Intel. NVENC does not raise it for B-frames by
 //!   itself, so that is done here.
-//! * The driver wakes nobody: each output has an event, which is polled when
-//!   the next frame arrives and only waited for when the encoder falls behind.
+//! * Outputs are polled after every frame, which saves wake-ups. The capture
+//!   loop only waits for one when the encoder falls behind or the stream ends.
 
 use std::{
     collections::VecDeque,
@@ -31,8 +28,8 @@ use windows::{
 use crate::{Encoder, Error, Settings, Sink, input_textures, nvenc_sys::*, packager::Packager};
 
 const B_FRAMES: i32 = 3;
-/// Groups of pictures that may be late by this many frames before the capture
-/// loop waits for the encoder. NVIDIA asks for at least three.
+/// Outputs on top of those that a group of B-frames needs. The capture loop
+/// waits for the encoder when all are in use. NVIDIA asks for at least three.
 const SPARE: usize = 3;
 /// The GPU hangs when a frame takes longer than this.
 const PATIENCE: Duration = Duration::from_secs(5);
@@ -401,7 +398,7 @@ impl NvencEncoder {
         Ok(true)
     }
 
-    /// One frame less shows this texture.
+    /// Ends one use of a texture. The last one unmaps it.
     unsafe fn release(&mut self, texture: usize) -> Result<(), Error> {
         let input = &mut self.inputs[texture];
         input.uses -= 1;
@@ -563,8 +560,8 @@ impl Drop for NvencEncoder {
     }
 }
 
-/// No machine of the author has an NVIDIA GPU, so a stand-in for the driver
-/// checks the rules of the interface: order, mapping and clean-up.
+/// A stand-in for the driver checks the rules of the interface without an
+/// NVIDIA GPU: order, mapping and clean-up.
 #[cfg(test)]
 mod tests {
     use std::{cell::RefCell, collections::HashMap};

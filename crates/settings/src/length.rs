@@ -1,8 +1,8 @@
 //! The length of the replay: how it reads in a sentence, where it lies on the
 //! slider, and what people type for it.
 
-/// The lengths with a label under the slider, at equal distances. Most people
-/// want something around the middle, which gets the most room this way.
+/// The lengths with a label under the slider. They are at equal distances, so
+/// that the usual lengths in the middle get enough room.
 pub const STOPS: [(u32, &str); 9] = [
     (30, "30 s"),
     (60, "1 min"),
@@ -21,7 +21,7 @@ const MAX: u32 = STOPS[LAST].0;
 /// between two of them.
 const PULL: f32 = 0.06;
 
-/// Lengths that are not on a stop are multiples of this.
+/// The slider and the arrow keys only give multiples of this, in seconds.
 fn unit(seconds: u32) -> u32 {
     match seconds {
         0..60 => 10,
@@ -63,8 +63,8 @@ pub fn step(seconds: u32, up: bool) -> u32 {
     next.clamp(MIN, MAX)
 }
 
-/// The end of "Guardar ...": an article and the length. Nobody says "the last
-/// 1 hour and 30 minutes", so up to two hours it is minutes.
+/// The end of the headline: an article and the length. Between one and two
+/// hours it is in minutes, because people say "the last 90 minutes".
 pub fn words(seconds: u32) -> (&'static str, String) {
     let (hours, minutes, rest) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
     match (hours, minutes, rest) {
@@ -88,8 +88,8 @@ pub fn name(seconds: u32) -> String {
     }
 }
 
-/// Reads "25", "25 min", "1h30", "1,5 h" or "90 s". A number alone means
-/// minutes, and one after hours too.
+/// Reads "25", "25 min", "1h30", "1,5 h" or "90 s". A number without a unit
+/// means minutes, or seconds if it comes after minutes.
 pub fn parse(text: &str) -> Option<u32> {
     let text = text.trim().to_lowercase().replace(',', ".").replace(" e ", " ");
     let mut left = text.as_str();

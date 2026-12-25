@@ -21,7 +21,7 @@ use eframe::egui;
 /// not drawn, but the taskbar and screen readers use it.
 const TITLE: &str = "Configurações do Latch";
 
-/// Only for the taskbar.
+/// For the taskbar and Alt+Tab. The title bar does not show it.
 const ICON: &[u8] = include_bytes!("../../../assets/latch-128.png");
 
 fn main() -> eframe::Result {

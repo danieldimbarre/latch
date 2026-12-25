@@ -16,12 +16,13 @@ use crate::{
     },
 };
 
-/// Height of every control.
+/// Height of a control in its row.
 pub const HEIGHT: f32 = 44.0;
 /// Space above and below a control in its row.
 const PAD: f32 = 10.0;
 
-/// Names under which the lines of a page and how far it has to reach are kept.
+/// Keys of what egui remembers: the lines of a page, and how far down the page
+/// has to reach.
 const LINES: &str = "lines";
 const REACH: &str = "reach";
 
@@ -149,7 +150,7 @@ pub fn line(ui: &Ui, y: f32) {
     ui.data_mut(|d| d.get_temp_mut_or_default::<Vec<f32>>(Id::unique(LINES)).push(y));
 }
 
-/// Marks what waits for "Aplicar".
+/// Marks what waits for the Apply button.
 pub fn waiting_dot(ui: &Ui, center: Pos2) {
     ui.painter().circle_filled(center, 3.0, WARN);
 }
@@ -168,7 +169,7 @@ impl<'a> Row<'a> {
         Self { title, hint, color: DIM, waits: false }
     }
 
-    /// Whether a change of it waits for "Aplicar".
+    /// Whether a change of it waits for the Apply button.
     pub fn waits(self, waits: bool) -> Self {
         Self { waits, ..self }
     }
@@ -446,7 +447,8 @@ pub struct Field<'a> {
     pub active: bool,
 }
 
-/// A value and what can be done with it. All of it is one button.
+/// A value and what can be done with it. All of it is one button, except the
+/// extra action.
 pub fn field(ui: &mut Ui, field: Field) -> Pressed {
     let (rect, whole) = ui.allocate_exact_size(vec2(ui.available_width(), HEIGHT), Sense::click());
     let enabled = ui.is_enabled();
@@ -687,7 +689,7 @@ pub enum Look {
     Large,
     /// In a frame of its own.
     Box,
-    /// Alone until the mouse comes near.
+    /// Without a frame until the mouse is over it.
     Plain,
 }
 
@@ -810,15 +812,16 @@ pub fn begin_page(ui: &Ui) {
     });
 }
 
-/// Leaves room below a page, and more if what is open can only be shown from
-/// one line on with it.
+/// Leaves room below a page. An open section may need more room, so that the
+/// page can scroll until it starts with a whole row.
 pub fn end_page(ui: &mut Ui) {
     let reach = ui.data(|d| d.get_temp::<f32>(Id::unique(REACH))).unwrap_or(0.0);
     ui.add_space((reach - ui.cursor().top()).max(28.0));
 }
 
-/// Shows the upper part of `content` that belongs to `share`. What opens below
-/// `head` is scrolled into view, so far that the page starts with a whole row.
+/// Shows the upper part of `content`: `share` of its height, 0..=1. What opens
+/// below `head` is scrolled into view, and the page then starts with a whole
+/// row.
 pub fn unroll(
     ui: &mut Ui,
     id: Id,
@@ -870,8 +873,8 @@ pub fn unroll(
     }
 }
 
-/// How loud a track is. Sound is judged in decibels, so the line shows them. It
-/// rises at once and falls slowly, like the needle of a real meter.
+/// How loud a track is. The line is in decibels, because they match how loud a
+/// sound seems. It rises and falls smoothly.
 pub fn meter(ui: &Ui, id: Id, rect: Rect, peak: f32) {
     let decibels = 20.0 * peak.max(1e-6).log10();
     let share = ((decibels + 60.0) / 60.0).clamp(0.0, 1.0);

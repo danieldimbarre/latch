@@ -128,7 +128,8 @@ fn decode(info: &DXGI_OUTDUPL_POINTER_SHAPE_INFO, data: &[u8]) -> (usize, usize,
             if info.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR.0 as u32 {
                 pixels[i] = value;
             } else if value >> 24 == 0 {
-                // Masked colour: zero alpha replaces, anything else inverts.
+                // Masked colour: zero alpha replaces. Otherwise every colour
+                // but black inverts.
                 pixels[i] = value | BLACK;
             } else {
                 inverted[i] = value & 0xff_ffff != 0;

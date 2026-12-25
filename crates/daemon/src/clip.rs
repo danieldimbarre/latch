@@ -73,7 +73,7 @@ fn publish(partial: &Path, folder: &Path, stem: &str) -> io::Result<PathBuf> {
     unreachable!()
 }
 
-/// Whether Windows deletes the file when it is closed.
+/// Sets whether Windows deletes the file when it is closed.
 fn set_temporary(file: HANDLE, temporary: bool) -> windows::core::Result<()> {
     let info = FILE_DISPOSITION_INFO { DeleteFile: temporary.into() };
     // SAFETY: the structure matches the information class.
@@ -106,8 +106,8 @@ fn write_all(
     let handle = HANDLE(file.as_raw_handle());
     // An error or a crash leaves nothing behind.
     set_temporary(handle, true)?;
-    // Reserving the space first gives a contiguous file and an early error if
-    // the disk is full.
+    // Reserving the space first keeps the file in large pieces and gives an
+    // early error if the disk is full.
     let reserve = FILE_ALLOCATION_INFO { AllocationSize: total };
     // SAFETY: the structure matches the information class.
     unsafe {
@@ -139,7 +139,7 @@ fn write_all(
     Ok(())
 }
 
-/// Turns a window title or program name into a valid file name.
+/// Turns the name of a program into a valid name for a file or a folder.
 pub fn safe_name(name: &str) -> String {
     let clean: String = name
         .chars()

@@ -20,7 +20,7 @@ use windows::Win32::{
 };
 
 /// The encoder that Intel registers in Windows crashes when a process runs two
-/// at once. Latch never does that, so the tests take turns.
+/// at once, so the tests take turns.
 static TURN: Mutex<()> = Mutex::new(());
 
 const FPS: u32 = 60;
@@ -75,7 +75,8 @@ fn run(backend: Backend, settings: Settings, at: &[i64], name: &str) {
     let (codec, size) = (settings.codec, (settings.width, settings.height));
     let mut encoder = match backend.open(&device, &settings) {
         Ok(encoder) => encoder,
-        // Drivers may leave codecs out here. The preferred backend may not.
+        // Drivers may leave codecs out of Media Foundation. Through their own
+        // runtime every codec must open.
         Err(e) if backend == Backend::MediaFoundation => {
             return println!("Media Foundation, {codec:?}: {e}");
         }
@@ -211,7 +212,7 @@ fn every_rate(backend: Backend) {
         let frames = fps as i64 * 7;
         let mut surface = 0;
         for n in 0..frames {
-            // Without a free one the last picture is repeated, like in the recorder.
+            // Without a free surface the last picture is repeated.
             surface = encoder.free_surface().unwrap_or(surface);
             encoder.encode(surface, n * TICKS_PER_SECOND / fps as i64, &mut store).unwrap();
         }

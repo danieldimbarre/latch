@@ -1,4 +1,5 @@
-//! Messages between the daemon and the settings window.
+//! Messages between the daemon and its clients, the settings window and the
+//! command line.
 //!
 //! Frames are a little-endian `u32` length followed by a postcard body.
 
@@ -25,7 +26,7 @@ pub enum Request {
     Hello {
         protocol: u32,
     },
-    /// Everything the settings window shows. Lists devices, so ask only once.
+    /// Everything the settings window shows. Slow, because it lists devices.
     GetState,
     /// Only the part that changes all the time.
     GetStatus,
@@ -104,8 +105,8 @@ pub struct Status {
     pub levels: Vec<f32>,
 }
 
-/// Postcard is not self-describing and cannot carry the tagged, flattened types
-/// that make the configuration file pleasant to read. It travels as TOML text.
+/// Postcard is not self-describing, so it cannot carry the tagged and flattened
+/// types of the configuration. The configuration is sent as TOML text instead.
 mod as_toml {
     use super::Config;
     use serde::{Deserialize, Deserializer, Serializer, de::Error as _, ser::Error as _};

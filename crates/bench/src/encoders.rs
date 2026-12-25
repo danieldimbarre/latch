@@ -26,13 +26,14 @@ use crate::{
     picture::{FRAMES, Picture, order},
 };
 
-/// As fast as possible, so many times this long. The best one counts: a GPU
-/// takes a moment to raise its clock, and other programs only make it slower.
+/// Length of a run at full speed. The best one counts, because a GPU takes a
+/// moment to raise its clock and other programs only make it slower.
 const SPRINT: Duration = Duration::from_millis(150);
 const SPRINTS: usize = 6;
-/// At the speed of the recording for this long.
+/// Length of the run at the speed of the recording.
 const WALK: Duration = Duration::from_millis(600);
-/// Next to a game, so many times this long, with as much time without it.
+/// Length of a run next to a game. The game also runs alone, as often and for
+/// the same time.
 const VISIT: Duration = Duration::from_millis(130);
 const VISITS: usize = 8;
 
@@ -131,8 +132,8 @@ struct Recording<'a> {
 
 impl Recording<'_> {
     fn frame(&mut self) -> Result<(), Error> {
-        // Without a free surface the encoder is behind and gets the last picture
-        // again, like in the recorder.
+        // Without a free surface the encoder is behind. It gets the last
+        // picture again.
         if let Some(surface) = self.encoder.free_surface() {
             let picture = self.processor.input(&self.film[order(self.frames)])?;
             self.processor.convert(picture, None, surface)?;
@@ -220,7 +221,8 @@ fn attempt(
         * (mean(usual.0 - count, usual.1 - bytes) * (settings.fps as f64 - often)
             + mean(keys.0, keys.1) * often);
 
-    // Taking turns, and turns in going first, cancels out what changes slowly.
+    // The game is measured alone and next to the recording. The order
+    // alternates, so that slow changes cancel out.
     let game = Game::start(&target.device)?;
     let mut lost = Vec::new();
     let (first, repeated) = (recording.frames, recording.repeated);
@@ -243,6 +245,8 @@ fn attempt(
     let shown = (recording.frames - first) as i64 - (recording.repeated - repeated) as i64;
     let due = VISIT.as_secs_f64() * VISITS as f64 * settings.fps as f64;
     recording.encoder.flush(&mut |_| {})?;
+    // The highest and the lowest quarter do not count. Other programs cause
+    // them.
     lost.sort_by(f64::total_cmp);
     let typical = &lost[lost.len() / 4..lost.len() - lost.len() / 4];
     let mean = || (typical.iter().sum::<f64>() / typical.len() as f64).max(0.0) as f32;

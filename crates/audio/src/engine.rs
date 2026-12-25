@@ -32,14 +32,14 @@ use crate::{
     wasapi::{self, Stream},
 };
 
-/// Interval between two reads. 25 ms was the longest that never lost samples.
+/// Interval between two reads. With a longer one Windows can drop samples.
 const PERIOD_MS: i32 = 20;
-/// How far encoding stays behind the present. Sound that arrives later than
-/// this is lost. Video leaves its encoder later still, so this delays nothing.
+/// How far encoding stays behind the present, in samples. Sound that arrives
+/// later than this is lost. Saving a clip waits for this time.
 const MARGIN: i64 = SAMPLE_RATE as i64 / 10;
 /// How often to look for new processes and changed default devices.
 const SCAN: Duration = Duration::from_secs(2);
-/// Silent blocks after which the encoder has nothing left to say.
+/// Silent blocks after which the encoder holds no more sound.
 const SETTLED: u32 = 3;
 
 /// Receives the track number (0 is the first audio track), the decode time in
@@ -210,7 +210,8 @@ impl Worker {
         // Tells the scheduler that this is audio work. Optional.
         let mut task = 0;
         let class = AvSetMmThreadCharacteristicsW(w!("Audio"), &mut task);
-        // A normal sleep can take 31 ms instead of 20.
+        // A normal sleep can end much later than asked, because it waits for
+        // the next step of the system timer.
         let timer = CreateWaitableTimerExW(
             None,
             None,
@@ -278,7 +279,8 @@ impl Worker {
                         }
                     }
                     if track.stream.is_none() {
-                        // Latch itself is silent, so excluding it means "all".
+                        // If there is nothing else to exclude, exclude Latch.
+                        // That records every sound except its own.
                         let pid = track.process.as_ref().map_or(std::process::id(), |p| p.pid);
                         track.stream = Stream::process(pid, true).ok();
                     }

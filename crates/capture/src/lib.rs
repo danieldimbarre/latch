@@ -1,9 +1,9 @@
 //! Screen capture straight into encoder surfaces.
 //!
 //! A frame takes one step on the GPU: the video processor converts the desktop
-//! image to NV12, scales it if necessary, draws the cursor and writes into a
-//! texture that the encoder reads. None of this touches the 3D queue, which a
-//! game keeps busy, and nothing passes through system memory.
+//! image to the format of the encoder, scales it if necessary, draws the cursor
+//! and writes into a texture that the encoder reads. None of this touches the 3D
+//! queue, which a game keeps busy, and no frame passes through system memory.
 
 mod cursor;
 mod duplication;
@@ -43,7 +43,8 @@ pub enum Error {
     /// The desktop cannot be captured right now: a mode change, the lock
     /// screen or a UAC prompt. Opening the capture again later will work.
     Interrupted,
-    /// The GPU was reset or removed. The device has to be created again.
+    /// The GPU was reset or removed, or the monitor is not connected to it any
+    /// more. The device has to be created again.
     DeviceLost,
     /// A laptop with two GPUs runs this program on the one that the monitor is
     /// not connected to. Only the settings of Windows can change that.
@@ -96,7 +97,7 @@ pub enum Grab {
     /// appeared on the screen since the last one, and is zero if only the
     /// cursor changed.
     New { pictures: u32 },
-    /// Nothing changed since the last call. The surface was not touched.
+    /// There is no new picture. The surface was not touched.
     Unchanged,
 }
 
@@ -104,7 +105,7 @@ pub enum Grab {
 pub struct Monitor {
     /// Display device name such as `\\.\DISPLAY1`.
     pub id: String,
-    /// Model name reported by the monitor.
+    /// Name of the monitor in Windows, often just "Generic PnP Monitor".
     pub name: String,
     pub width: u32,
     pub height: u32,
@@ -219,8 +220,8 @@ impl Target {
                 HMODULE::default(),
                 D3D11_CREATE_DEVICE_VIDEO_SUPPORT
                     | D3D11_CREATE_DEVICE_BGRA_SUPPORT
-                    // The driver's helper threads pay off for thousands of
-                    // draw calls. For one blit per frame they only add wakeups.
+                    // The driver's helper threads help with thousands of draw
+                    // calls. For one blit per frame they only add wake-ups.
                     | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS,
                 Some(&[D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0]),
                 D3D11_SDK_VERSION,

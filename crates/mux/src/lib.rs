@@ -3,8 +3,7 @@
 //! The ring already stores samples the way an `mdat` box does, so the only work
 //! left is the sample table. [`header`] returns everything that precedes the
 //! sample data, padded to a page. A caller can therefore write the ring blocks
-//! after it with unbuffered I/O, without copying or evicting the file cache
-//! that a running game depends on.
+//! after it with unbuffered I/O, which leaves the file cache to a running game.
 
 pub mod bitstream;
 
@@ -190,7 +189,7 @@ pub fn header(movie: &Movie<'_>, snapshot: &Snapshot) -> Option<Vec<u8>> {
         pad += PAGE;
     }
     let data = (used + pad) as u64;
-    // Offsets in the ring are relative to `snapshot.base`.
+    // Added to a position in the log, this gives the offset in the file.
     let shift = data.wrapping_sub(snapshot.base);
     head.put(&self::moov(movie, &tracks, shift, wide)?);
     if pad > 0 {

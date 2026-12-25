@@ -212,8 +212,7 @@ impl Decoder {
 }
 
 /// Samples by which decoded audio lags behind what was encoded. Microsoft does
-/// not document the value and has changed it before, so it is measured with an
-/// impulse. This takes a few milliseconds.
+/// not document the value and it can change, so it is measured with an impulse.
 pub fn delay(kbps: u32) -> Result<i64> {
     const AT: usize = 4 * BLOCK + 300;
     let mut encoder = Encoder::new(kbps)?;

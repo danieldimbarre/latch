@@ -24,13 +24,13 @@ pub struct Duplication {
     duplication: IDXGIOutputDuplication,
     processor: Processor,
     cursor: Option<Cursor>,
-    /// Set until the first picture arrived.
+    /// Set until the first picture arrives.
     fresh: bool,
 }
 
 /// Gives the frame back in any case. Windows cannot compose the next frame
-/// into this image while it is held. Under a fully loaded GPU, holding it
-/// until the next tick halved the number of captured frames.
+/// into this image while it is held. On a busy GPU, holding it until the next
+/// tick loses frames.
 struct Held<'a>(&'a IDXGIOutputDuplication);
 
 impl Drop for Held<'_> {
@@ -75,7 +75,7 @@ impl Duplication {
         })
     }
 
-    /// What the driver cannot do, although this monitor needs it.
+    /// What this capture needs but the driver cannot do.
     pub fn missing(&self) -> Option<&'static str> {
         match &self.processor {
             p if !p.rotates => Some("turn the picture of this monitor upright"),

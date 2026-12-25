@@ -1,4 +1,4 @@
-//! The named pipe that the settings window talks to.
+//! The named pipe for the settings window and the command line.
 
 use std::{
     fs::File,
@@ -45,7 +45,7 @@ pub struct Server {
 unsafe impl Send for Server {}
 
 /// Allows access for the current user only. The default would let everybody on
-/// the machine read, and a clip path is nobody else's business.
+/// the machine read, and the paths of clips are private.
 struct Security(PSECURITY_DESCRIPTOR);
 
 impl Security {
@@ -180,8 +180,8 @@ pub fn ask(request: &Request) -> Option<Response> {
     ipc::receive(&mut pipe).ok()
 }
 
-/// Fills in what can be chosen. This takes a few hundred milliseconds, so it
-/// must not happen on the main thread.
+/// Fills in what can be chosen. This is slow, so it must not happen on the main
+/// thread.
 fn list_devices(state: &mut ipc::State) {
     static ABILITIES: OnceLock<(Vec<Codec>, bool)> = OnceLock::new();
     let monitors = latch_capture::monitors().unwrap_or_default();

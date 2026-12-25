@@ -1,5 +1,6 @@
-//! `latch-bench` prints what this PC can do, `latch-bench --pipe` talks to the
-//! settings window.
+//! `latch-bench [options] [folder]` prints what this PC can do. The folder
+//! decides which drive is measured. `--maximum`, `--ten-bit` and `--full-colour`
+//! ask for a better picture. `latch-bench --pipe` talks to the settings window.
 
 use std::io::{stdin, stdout};
 

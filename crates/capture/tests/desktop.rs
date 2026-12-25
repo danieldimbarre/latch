@@ -19,7 +19,7 @@ fn desktop_ends_up_in_a_clip() {
         println!("{monitor:?}");
     }
     let target = Target::open("").unwrap();
-    // A different shape than the monitor also covers scaling.
+    // A different size than the monitor also covers scaling.
     let (width, height) = (1280, 720);
     let (codec, ten_bit, full_colour) = (VideoCodec::Av1, false, false);
     let settings = Settings { codec, width, height, fps: 60, ten_bit, full_colour, quantiser: 80 };

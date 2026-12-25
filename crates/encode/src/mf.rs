@@ -1,11 +1,9 @@
 //! Any other GPU, through the encoder that its driver registers with Media
 //! Foundation. AMD, Intel, NVIDIA and Qualcomm all ship one.
 //!
-//! This is also the way out when the vendor's own runtime refuses to work. It
-//! is a little heavier: each frame costs a sample object, and Windows runs the
-//! encoder on threads of its own.
-//!
-//! Drivers differ in what they can be told, so everything but the format is a
+//! This is also the fallback when the runtime of a vendor does not work. It is
+//! a little heavier, because Windows runs the encoder on its own threads.
+//! Drivers differ in what they accept, so everything but the format is a
 //! request that may be ignored.
 
 use std::{
@@ -118,7 +116,6 @@ unsafe fn video_type(settings: &Settings, subtype: &GUID) -> windows::core::Resu
     kind.SetUINT64(&MF_MT_FRAME_RATE, pair(settings.fps, 1))?;
     kind.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pair(1, 1))?;
     kind.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
-    // BT.709 with limited range.
     kind.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32)?;
     kind.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32)?;
     kind.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
@@ -183,9 +180,9 @@ impl MfEncoder {
             VARIANT::from(eAVEncCommonRateControlMode_Quality.0 as u32),
         );
         let _ = tune(&CODECAPI_AVEncMPVGOPSize, VARIANT::from(settings.fps * GOP_SECONDS));
-        // B-frames slow AV1 down to a tenth on Intel, and other drivers do not
-        // know them. More than two are not certified for any codec, so many
-        // drivers stop there.
+        // B-frames make AV1 much slower on Intel, and other drivers do not know
+        // them. More than two are not certified for any codec, so many drivers
+        // stop there.
         let wanted: &[u32] = if settings.codec == VideoCodec::Av1 { &[0] } else { &[3, 2, 0] };
         let b_frames = wanted
             .iter()
@@ -209,7 +206,6 @@ impl MfEncoder {
         let input = if settings.ten_bit { MFVideoFormat_P010 } else { MFVideoFormat_NV12 };
         transform.SetInputType(0, &video_type(settings, &input)?, 0)?;
 
-        // AV1 has 255 steps, which some drivers divide by four.
         let quantiser = settings.quantiser as u64;
         let scale = if settings.codec == VideoCodec::Av1 { 255 } else { 51 };
         let raised = if scale == 255 { quantiser * 6 / 5 } else { quantiser + 2 };
@@ -284,7 +280,7 @@ impl MfEncoder {
         })
     }
 
-    /// Tells a lost GPU from other problems.
+    /// Finds out whether an error means that the GPU is lost.
     fn explain(&self, error: windows::core::Error) -> Error {
         // SAFETY: a plain query.
         match unsafe { self.device.GetDeviceRemovedReason() } {
@@ -341,7 +337,7 @@ impl MfEncoder {
         ManuallyDrop::drop(&mut buffers[0].pEvents);
         match result {
             Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
-                // The driver only wants to hear its own format confirmed.
+                // The driver only asks for its own format to be confirmed.
                 let format = self.transform.GetOutputAvailableType(0, 0)?;
                 self.transform.SetOutputType(0, &format, 0)?;
                 return Ok(());
@@ -356,7 +352,7 @@ impl MfEncoder {
         let buffer = sample.ConvertToContiguousBuffer()?;
         let (mut from, mut len) = (ptr::null_mut(), 0);
         buffer.Lock(&mut from, None, Some(&mut len))?;
-        // The way back is not exact, so look for the frame it belongs to.
+        // The time does not convert back exactly, so find the nearest frame.
         let at = (0..self.frames.len()).min_by_key(|i| (units(self.frames[*i].0) - time).abs());
         let Some(at) = at else { return Ok(()) };
         let (pts, _) = self.frames.swap_remove(at);
@@ -405,8 +401,8 @@ impl Encoder for MfEncoder {
             let start = Instant::now();
             loop {
                 match self.transform.ProcessInput(0, &sample, 0) {
-                    // Some drivers ask for a picture and refuse it all the same.
-                    // Nobody says whether they ask again, so this just retries.
+                    // Some drivers ask for a picture and still refuse it. It is
+                    // not documented whether they ask again, so this retries.
                     Err(e) if e.code() == MF_E_NOTACCEPTING && start.elapsed() < PATIENCE => {
                         self.listen(sink)?;
                         std::thread::sleep(Duration::from_millis(1));

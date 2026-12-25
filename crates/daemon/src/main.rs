@@ -33,7 +33,7 @@ struct Options {
     request: Option<Request>,
     /// `--close`: the installer is about to replace the files.
     close: bool,
-    /// `--uninstall`: the same, and Latch will not come back.
+    /// `--uninstall`: the same, and Latch does not start with Windows any more.
     uninstall: bool,
 }
 
@@ -56,8 +56,8 @@ fn options() -> Options {
     options
 }
 
-/// Windows slows down processes without a visible window. That would turn a
-/// 16 ms timer into anything.
+/// Windows slows down processes without a visible window and makes their timers
+/// less precise. Both would delay frames, so this turns them off.
 fn stay_awake() {
     let state = PROCESS_POWER_THROTTLING_STATE {
         Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,

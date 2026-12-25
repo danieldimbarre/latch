@@ -1,17 +1,11 @@
 //! Intel encoder on top of the VPL runtime.
 //!
-//! What was measured on an Arc B580 (driver 32.0.101.9175) and led to the
-//! settings below:
-//!
-//! * Constant quantiser and ICQ reach the same quality per bit. The driver
-//!   already raises the quantiser along the B pyramid; adding offsets on top
-//!   lowers quality.
-//! * Three B-frames beat zero and match seven. Target usage 4 matches 1.
-//! * Intra block copy costs nothing on game footage and saves a third of the
-//!   bits on scrolling text. Palette mode costs up to 2 % on games.
-//! * AV1 QVBR, look-ahead, skip frames, regions of interest and dirty
-//!   rectangles are rejected or ignored by the driver.
-//! * The D3D12 encoder produces the same picture for five times the CPU time.
+//! A constant quantiser gives the same quality per bit as ICQ. Target usage 4
+//! is as good as 1. The driver raises the quantiser along the B pyramid by
+//! itself, so `QPI`, `QPP` and `QPB` are equal. More than three B-frames gain
+//! nothing. Intra block copy saves bits on scrolling text and costs none in
+//! games. Palette mode makes recordings of games larger, so it is off. See
+//! docs/decisions.md for the other settings.
 
 use std::{collections::VecDeque, ffi::c_void, ptr};
 
@@ -31,9 +25,8 @@ use crate::{
     vpl_sys::*,
 };
 
-/// Frames in flight. One frame lets a busy GPU stall the capture loop for up to
-/// 25 ms. Two are as smooth as four, with and without a game that uses the whole
-/// GPU, and take 67 MB less memory.
+/// Frames in flight. With one, a busy GPU stalls the capture loop. More than
+/// two only cost memory.
 const ASYNC_DEPTH: u16 = 2;
 /// VPL counts time in 90 kHz units.
 const TICKS_PER_STAMP: i64 = TICKS_PER_SECOND / 90_000;
@@ -68,8 +61,8 @@ struct Task {
     sync: SyncPoint,
 }
 
-// The runtime allocates nothing itself: all input lives in our textures, and
-// the hardware encoder manages its own reference pictures.
+// Nothing is allocated through these callbacks: all input lives in `textures`,
+// and the hardware encoder manages its own reference pictures.
 unsafe extern "C" fn alloc(
     _: *mut c_void,
     _: *mut FrameAllocRequest,
@@ -220,7 +213,7 @@ impl VplEncoder {
         }
         result?;
         // Reordering holds a mini GOP, the queue holds `ASYNC_DEPTH`, one is
-        // being filled and one is kept for repeats.
+        // being filled, one is kept for repeats and one is spare.
         let count = 4 + ASYNC_DEPTH as usize + 3;
         *self.textures = input_textures(device, settings, count, true)?;
         Ok(())
@@ -336,8 +329,8 @@ impl VplEncoder {
         let capacity = mfx.BufferSizeInKB as usize * 1000 * mfx.BRCParamMultiplier.max(1) as usize;
         self.idle = (0..=param.AsyncDepth.max(1))
             .map(|_| {
-                // Zeroed memory is only committed page by page, so the worst
-                // case size does not cost real memory.
+                // Zeroed memory takes no RAM until it is written, so the worst
+                // case size costs little.
                 let mut data = vec![0; capacity];
                 let stream = Bitstream {
                     Data: data.as_mut_ptr(),
@@ -436,7 +429,8 @@ impl VplEncoder {
                     }
                 }
                 ERR_MORE_DATA => {
-                    // The frame was taken but no output is due yet.
+                    // The frame was taken but no output is due yet. Without a
+                    // frame, nothing is left to drain.
                     self.idle.push(task);
                     return Ok(false);
                 }

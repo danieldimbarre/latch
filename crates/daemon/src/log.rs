@@ -1,5 +1,4 @@
-//! A small log file, because a program without a console has to complain
-//! somewhere.
+//! A small log file. A program without a console cannot show its errors.
 
 use std::{
     fmt,
@@ -13,7 +12,7 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 
 static FILE: OnceLock<Mutex<File>> = OnceLock::new();
 
-/// Older content is dropped once the file exceeds this.
+/// A file with more bytes than this is emptied when the daemon starts.
 const LIMIT: u64 = 256 << 10;
 
 pub fn open(path: &Path) {

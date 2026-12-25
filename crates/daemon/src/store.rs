@@ -25,7 +25,7 @@ use windows::Win32::{
 };
 
 const PREFIX: &str = ".latch-buffer-";
-/// Disk space is reserved in steps of this size. The file stays in one piece
+/// Disk space is reserved in steps of this size. The file stays in large pieces
 /// although other programs write too, and the file system has less to log.
 const STEP: u64 = 256 << 20;
 
@@ -113,7 +113,8 @@ impl DiskStore {
     }
 }
 
-/// Files that survived a power failure. Those in use cannot be deleted.
+/// Deletes files that a power failure left behind. One that is still in use
+/// keeps working until it is closed.
 fn remove_leftovers(folder: &Path) {
     let Ok(entries) = std::fs::read_dir(folder) else { return };
     for entry in entries.flatten() {

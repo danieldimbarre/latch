@@ -1,5 +1,5 @@
 //! Processor time from the cycle counter. The times that Windows keeps move in
-//! steps of 15 ms, too coarse for an encoder that needs 50 µs per frame.
+//! steps of 15 ms, too coarse for the short work of an encoder.
 
 use std::time::{Duration, Instant};
 
@@ -17,11 +17,12 @@ impl Clock {
         while start.elapsed() < Duration::from_millis(20) {
             std::hint::spin_loop();
         }
-        // An interrupted loop counts too few cycles, but 20 ms average it out.
+        // An interruption makes the count too low. A loop of 20 ms keeps that
+        // error small.
         Self((thread() - before) as f64 / start.elapsed().as_secs_f64() / 1e6)
     }
 
-    /// Microseconds of processor time that this process spent in `work`.
+    /// Microseconds of processor time that this process spent during `work`.
     pub fn time(&self, work: impl FnOnce()) -> f64 {
         let before = process();
         work();

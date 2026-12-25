@@ -1,4 +1,4 @@
-//! A short confirmation, generated instead of shipped.
+//! Short sounds for success and failure, generated in code.
 
 use std::sync::OnceLock;
 

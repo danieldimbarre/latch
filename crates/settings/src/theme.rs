@@ -1,4 +1,4 @@
-//! Colours and type: black, and the blues that Intel uses in its own program.
+//! Colours and fonts. The window is black with blue details.
 
 use std::sync::Arc;
 
@@ -22,7 +22,7 @@ const BAND_FIELD: Color32 = rgb(0x242424);
 const BAND_HOVER: Color32 = rgb(0x383838);
 /// The part of a slider that is not filled.
 pub const RAIL: Color32 = rgb(0x5C5C5C);
-/// The empty part of a sound meter.
+/// The empty part of a sound meter or a progress bar.
 pub const WELL: Color32 = rgb(0x2E2E2E);
 /// Between two settings.
 pub const LINE: Color32 = rgb(0x1F1F1F);
@@ -61,7 +61,7 @@ pub fn strong(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name(STRONG.into()))
 }
 
-/// The cut of the typeface for large words.
+/// The variant of the font for large words.
 pub fn display(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name(DISPLAY.into()))
 }
@@ -138,7 +138,7 @@ pub fn apply(ctx: &Context) {
 const LIFT: f32 = -0.1;
 
 /// The variable font of Windows 11, or the older one of Windows 10. The fonts
-/// of egui stay behind them for symbols they lack.
+/// of egui are the fallback for symbols they lack.
 fn fonts(ctx: &Context) {
     let windows = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into());
     let read = |name: &str| std::fs::read(format!(r"{windows}\Fonts\{name}")).ok();
@@ -152,7 +152,7 @@ fn fonts(ctx: &Context) {
     let named = |name: &str| FontFamily::Name(name.into());
     if let Some(file) = read("SegUIVar.ttf") {
         let file: &'static [u8] = file.leak();
-        // Weight and optical size. The large cut is narrower and finer.
+        // Weight and optical size. The large variant is narrower and finer.
         for (family, name, weight, size) in [
             (FontFamily::Proportional, "text", 400.0, 12.0),
             (named(STRONG), STRONG, 600.0, 12.0),
@@ -179,7 +179,7 @@ fn fonts(ctx: &Context) {
     if let Some(file) = symbols {
         add(FontFamily::Name(ICONS.into()), ICONS, FontData::from_owned(file), &fallback);
     }
-    // A family without a font would panic when it is used.
+    // Text in a family without a font would show as boxes.
     for name in [STRONG, DISPLAY, DISPLAY_STRONG, ICONS] {
         fonts.families.entry(named(name)).or_insert_with(|| fallback.clone());
     }

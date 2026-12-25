@@ -1,6 +1,6 @@
 //! Hand-written bindings for the part of the NVENC API that Latch uses, at
 //! version 12.0: the first one with AV1. NVIDIA guarantees that newer drivers
-//! keep accepting it, and every driver that knows the RTX 40 series has it.
+//! keep accepting it, and every driver for a card that encodes AV1 has it.
 //!
 //! The assertions at the end hold offsets that were computed from the official
 //! header, not from this file.

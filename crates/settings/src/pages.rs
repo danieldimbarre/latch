@@ -1,6 +1,6 @@
-//! The pages of the window. Each one opens with a sentence that says what
-//! Latch does now, and the control that changes it. What few people need is
-//! behind "Avançado".
+//! The pages of the window. Each one starts with a sentence that says what is
+//! set, and the control that changes it. What few people need is in the
+//! advanced section.
 
 use std::path::PathBuf;
 
@@ -45,7 +45,7 @@ impl Page {
         }
     }
 
-    /// Whether changes on this page wait for "Aplicar".
+    /// Whether changes on this page wait for the Apply button.
     pub fn waits(self, used: &Config, draft: &Config) -> bool {
         waits(used, draft, |to, from| match self {
             Self::Replay => {
@@ -103,7 +103,7 @@ pub fn size(mb: f64) -> String {
     }
 }
 
-/// Reads "1,5 GB", "512 MB" or a number, which are gigabytes if it is small.
+/// Reads "1,5 GB", "512 MB" or a plain number. A small one means gigabytes.
 fn read_size(words: &str) -> Option<u32> {
     let words = words.trim().to_lowercase().replace(',', ".");
     let end = words.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(words.len());
@@ -295,7 +295,8 @@ fn duration(app: &mut App, ui: &mut Ui, state: &State) {
 fn cost(app: &mut App, ui: &mut Ui, state: &State) {
     let (used, status) = (&state.config, &state.status);
     let buffer = &mut app.draft.buffer;
-    // The first minute says too little, and another quality nothing at all.
+    // Less than a minute is too little to judge, and other video settings have
+    // another bitrate.
     let known = status.buffered_seconds >= 60.min(used.buffer.seconds)
         && status.bitrate_kbps > 0
         && (&used.capture, &used.video) == (&app.draft.capture, &app.draft.video);
@@ -309,7 +310,7 @@ fn cost(app: &mut App, ui: &mut Ui, state: &State) {
         let limit = size(buffer.max_mb as f64);
         let words = format!("No limite de {limit} cabem cerca de {fits}.");
         let rect = note(ui, WARN, &words);
-        // Some room, because games are heavier than a desktop.
+        // With some room, because a game takes more space than a desktop.
         let enough = AMOUNTS.into_iter().find(|a| *a as f64 >= total * 1.2);
         let enough = enough.unwrap_or(AMOUNTS[AMOUNTS.len() - 1]);
         let at = pos2(rect.right() + 12.0, rect.center().y);
@@ -326,7 +327,7 @@ fn cost(app: &mut App, ui: &mut Ui, state: &State) {
             format!(": até {} na memória e o resto no SSD", size(buffer.ram_mb as f64))
         }
     };
-    // A still desktop says nothing about a game.
+    // A low bitrate comes from a still desktop. A game needs more.
     let more = if status.bitrate_kbps < 8_000 { " Jogos ocupam mais." } else { "" };
     let before = length::name(used.buffer.seconds);
     let total = size(total);
@@ -551,7 +552,7 @@ fn general(app: &mut App, ui: &mut Ui, state: &State) {
     });
 }
 
-/// "Alt+X" with room to breathe.
+/// A shortcut as it is shown, such as "Alt + F10".
 pub fn spaced(shortcut: &str) -> String {
     shortcut.replace('+', " + ")
 }
@@ -569,17 +570,18 @@ fn answer(events: &[egui::Event], down: impl Fn(Key) -> bool) -> Option<Option<H
         let &egui::Event::Key { key, physical_key, pressed, modifiers: m, .. } = event else {
             return None;
         };
-        // Ctrl+C and its likes arrive as "copy", and the key only shows when it
-        // is let go. Any other release may be of the key that opened the field.
+        // Ctrl+C, Shift+Insert and similar arrive as clipboard events. Their
+        // key only shows when it is released, and so does Print Screen. Any
+        // other release may be of the key that opened the field.
         if !pressed && !(m.ctrl || m.shift || key == Key::PrintScreen) {
             return None;
         }
         if key == Key::Escape {
             return Some(None);
         }
-        // For AltGr, the right Alt of many layouts, the window library reports
-        // neither Ctrl nor Alt. Windows sees both, and the key alone would be
-        // taken from every program.
+        // For AltGr, the right Alt of many layouts, winit reports neither Ctrl
+        // nor Alt, but Windows sees both. Without them the shortcut would be
+        // the key alone, and no other program would receive that key.
         let altgr = right_alt && !m.alt;
         let prefix = [
             (m.ctrl || altgr, "Ctrl+"),
@@ -588,9 +590,9 @@ fn answer(events: &[egui::Event], down: impl Fn(Key) -> bool) -> Option<Option<H
             (win, "Win+"),
         ];
         let prefix: String = prefix.iter().filter(|m| m.0).map(|m| m.1).collect();
-        // With Shift the digit row reports symbols, so its place names the key.
+        // Shift turns the digit row into symbols, so the physical key is used.
         let digit = physical_key.filter(|k| k.name().bytes().all(|b| b.is_ascii_digit()));
-        // Ctrl and Alt are keys too. They name no shortcut, so the field waits on.
+        // Ctrl or Alt alone is no shortcut, so the field keeps waiting.
         let mut keys = [Some(key), digit].into_iter().flatten();
         keys.find_map(|key| Hotkey::parse(&format!("{prefix}{}", key.name()))).map(Some)
     })
@@ -688,7 +690,7 @@ mod tests {
         let takes = |events: &[egui::Event], text: &str| {
             assert_eq!(said(events), Some(Some(text.into())), "{text}");
         };
-        // Alt or Ctrl on its own is not the end of it, in one frame or in two.
+        // A modifier alone is no answer. The key may follow in the same frame.
         assert_eq!(said(&[down(Key::AltLeft, ALT)]), None);
         assert_eq!(said(&[down(Key::ControlLeft, CTRL)]), None);
         assert_eq!(said(&[down(Key::ShiftLeft, SHIFT)]), None);
@@ -703,8 +705,8 @@ mod tests {
         // Shift turns a digit into a symbol.
         let symbol = event(Key::Exclamationmark, Some(Key::Num1), true, SHIFT);
         takes(&[symbol], "Shift+1");
-        // AltGr hides Ctrl and Alt, in the frame of the key or before it. A right
-        // Alt that is only Alt stays one.
+        // AltGr hides Ctrl and Alt, in the frame of the key or before it. On a
+        // layout without AltGr the right Alt is only Alt.
         takes(&[down(Key::AltRight, NONE), down(Key::X, NONE)], "Ctrl+Alt+X");
         let before = answer(&[down(Key::X, NONE)], |k| k == Key::AltRight);
         assert_eq!(before.flatten().map(|h| h.to_string()), Some("Ctrl+Alt+X".into()));

@@ -1,5 +1,7 @@
-//! A stand-in for a game: it draws as fast as the GPU allows, with a shader
-//! that reads textures and calculates.
+//! A synthetic game. It draws as fast as the GPU allows and waits for the memory
+//! of the GPU most of the time, because that is what a recording shares with a
+//! game. The clock of the GPU times every draw, so a busy processor hardly
+//! changes the result.
 
 use std::{
     mem::replace,

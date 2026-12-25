@@ -1,11 +1,11 @@
 //! Hardware video encoders behind one interface.
 //!
 //! An encoder owns its input textures. The capture side renders straight into
-//! them, so a frame is written once and never copied on its way to the encoder.
+//! them, so a frame is never copied on its way to the encoder.
 //!
-//! Intel and NVIDIA are driven through the runtimes that ship with their
-//! drivers, everything else through Media Foundation. A new backend only needs
-//! another [`Encoder`] and a place in [`backends`].
+//! Intel and NVIDIA GPUs use the runtimes of their drivers first. Media
+//! Foundation is their fallback and serves all other GPUs. A new backend needs
+//! an [`Encoder`], a variant of [`Backend`] and a place in [`backends`].
 
 mod mf;
 mod nvenc;
@@ -38,6 +38,7 @@ pub struct Settings {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
+    /// Ten bits for each value instead of eight.
     pub ten_bit: bool,
     /// The colour of every pixel instead of every fourth.
     pub full_colour: bool,
@@ -59,16 +60,17 @@ impl Settings {
 
 #[derive(Debug)]
 pub enum Error {
-    /// The driver is installed without its encoder runtime.
+    /// The encoder runtime is missing, is too old or lacks the codec.
     RuntimeMissing(String),
-    /// The driver rejected these settings.
+    /// A call to the driver failed, for example because of the settings.
     Rejected {
         call: &'static str,
         status: i32,
-        /// What the driver says about it, often nothing.
+        /// An explanation, from the driver or from Latch. Often empty.
         detail: String,
     },
-    /// The GPU was reset or removed. The device has to be created again.
+    /// The GPU hangs, or it was reset or removed. The device has to be created
+    /// again.
     DeviceLost,
     Windows(windows::core::Error),
 }
@@ -107,7 +109,7 @@ pub struct Encoded<'a> {
 pub type Sink<'a> = &'a mut dyn FnMut(Encoded<'_>);
 
 pub trait Encoder {
-    /// Input textures in NV12, or P010 for ten bit.
+    /// Input textures.
     fn surfaces(&self) -> &[ID3D11Texture2D];
 
     /// The format of the input. It has fewer bits or less colour than the
@@ -124,8 +126,8 @@ pub trait Encoder {
     fn free_surface(&self) -> Option<usize>;
 
     /// Submits a surface. Finished access units are passed to `sink`, usually
-    /// those of earlier frames. Frames need not be evenly spaced: key frames
-    /// come every two seconds all the same.
+    /// those of earlier frames. Frames may be unevenly spaced. Key frames still
+    /// come every two seconds.
     fn encode(&mut self, surface: usize, pts: i64, sink: Sink<'_>) -> Result<(), Error>;
 
     /// Finishes all pending frames.
@@ -155,7 +157,7 @@ impl Backend {
         device: &ID3D11Device,
         settings: &Settings,
     ) -> Result<Box<dyn Encoder>, Error> {
-        // No GPU makes ten bit H.264 that players accept.
+        // Most GPUs and players do not support ten bit H.264.
         let ten_bit = settings.ten_bit && settings.codec != VideoCodec::H264;
         // Only HEVC has an encoder for full colour from both Intel and NVIDIA.
         // Media Foundation is a fallback, so it always takes the common format.

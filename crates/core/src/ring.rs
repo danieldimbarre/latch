@@ -57,12 +57,11 @@ impl PageBuf {
     fn blocks(count: usize) -> Self {
         let len = count.max(1) * BLOCK_SIZE;
         let layout = Self::layout(len);
-        // SAFETY: the layout is not zero sized. The first `write` or `read`
-        // fills the bytes before anybody looks at them.
+        // SAFETY: the layout is not zero sized.
         let start = unsafe { alloc(layout) };
         let Some(start) = NonNull::new(start) else { handle_alloc_error(layout) };
-        // Zeroing a recycled block costs far less than one encoded frame and
-        // keeps every byte initialised.
+        // SAFETY: the memory is `len` bytes long. The zeros initialise every
+        // byte, which `deref` relies on.
         unsafe { start.as_ptr().write_bytes(0, len) };
         Self { start, len }
     }
@@ -169,8 +168,8 @@ pub struct SpillJob {
 
 impl SpillJob {
     pub fn run(&self, store: &dyn BlockStore) -> io::Result<()> {
-        // Only the ring and snapshots hold strong references. If they are all
-        // gone the block expired while queued and must not cost a write.
+        // Apart from this job only the ring and snapshots hold the block. If
+        // none of them does, it expired while queued and must not cost a write.
         if Arc::strong_count(&self.block) == 1 {
             return Ok(());
         }
@@ -185,8 +184,8 @@ impl SpillJob {
     }
 }
 
-/// One packet in the log. Offsets are relative to its GOP to stay at 16 bytes:
-/// twenty minutes with three audio tracks need about 240 000 of these.
+/// One packet in the log. Offsets and times are relative to its GOP to stay at
+/// 16 bytes: twenty minutes with three audio tracks need about 240 000 of them.
 #[derive(Clone, Copy, Debug)]
 struct Entry {
     offset: u32,
@@ -198,13 +197,14 @@ struct Entry {
 
 const LEN_BITS: u32 = 26;
 
-/// Video that is missing for longer than this ends the replay before it. A
-/// clip must not jump over the time that was not recorded, and the sound of
-/// that time has no picture to belong to.
+/// If video is missing for longer than this, the replay starts again when it
+/// comes back. A clip must not jump over time that was not recorded, and sound
+/// without a picture is not kept.
 const GAP: i64 = 5 * TICKS_PER_SECOND;
-/// GOPs before the first one of a clip that can hold sound for it. Sound runs
-/// ahead of video by what the encoder holds back. Of a still screen, which
-/// yields two frames per second, that is more than a whole GOP.
+/// GOPs before the first one of a clip that can hold sound for it. A still
+/// screen can give only two frames per second. The frames that the encoder holds
+/// back then last longer than a whole GOP, and the sound of that time lies before
+/// them in the log.
 const LEAD: usize = 2;
 
 #[derive(Clone, Debug)]
@@ -216,19 +216,20 @@ struct Gop {
     entries: Vec<Entry>,
 }
 
-/// Limits of the ring.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
     /// Length of the replay window in seconds.
     pub seconds: u32,
-    /// Upper bound for the whole log. Constant-quality encoding has no bitrate
-    /// ceiling, so this is what protects the machine from an unusual scene.
+    /// Limit for the whole log, checked at every key frame. The open GOP and the
+    /// `LEAD + 1` before it stay in any case, even if they pass it.
+    /// Constant-quality encoding has no bitrate limit, so without this a complex
+    /// scene could fill the memory or disk.
     pub max_bytes: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Usage {
-    /// Seconds of video that a save would contain right now, in ticks.
+    /// Length of the video that a save would contain, in ticks.
     pub ticks: i64,
     /// Length of everything that is held. A save may need the sound of a few
     /// seconds more.
@@ -287,7 +288,7 @@ impl Ring {
     }
 
     /// Appends a packet. Everything before the first video key frame is
-    /// dropped, because no decoder could use it.
+    /// dropped, because a clip can only start at one.
     pub fn push(&mut self, packet: Packet<'_>) {
         debug_assert!(packet.data.len() < 1 << LEN_BITS && packet.track < 32);
         let gap = packet.dts - self.last_dts > GAP;
@@ -358,7 +359,7 @@ impl Ring {
         self.spilled_bytes += BLOCK_SIZE as u64;
     }
 
-    /// Changes the window. A smaller one takes effect with the next key frame.
+    /// Changes the limits. Smaller ones take effect with the next key frame.
     pub fn set_limits(&mut self, limits: Limits) {
         self.limits = limits;
     }
@@ -394,8 +395,9 @@ impl Ring {
         std::mem::take(&mut self.jobs)
     }
 
-    /// Drops GOPs that a save ending at `now` no longer needs, except the ones
-    /// with sound for the first that is left.
+    /// Drops GOPs that no save needs that ends at `now` or later, and the oldest
+    /// ones while the log is too large. `LEAD` GOPs before the first needed one
+    /// stay, because they can hold its sound.
     fn evict(&mut self, now: i64) {
         let window = self.limits.seconds as i64 * TICKS_PER_SECOND;
         while self.gops.len() > LEAD + 1
@@ -425,7 +427,7 @@ impl Ring {
         self.spilling.len() as u64 * BLOCK_SIZE as u64
     }
 
-    /// Forgets everything, for example after a change of resolution.
+    /// Forgets everything, for example when another encoder takes over.
     pub fn clear(&mut self) {
         self.first_block += self.blocks.len() as u64 + 1;
         self.fill = 0;
@@ -546,7 +548,7 @@ pub struct Sample {
     pub composition_offset: i32,
 }
 
-/// A frozen replay that no longer needs the ring.
+/// A frozen replay that does not need the ring.
 pub struct Snapshot {
     /// In log order, which is decode order within each track.
     pub samples: Vec<Sample>,
@@ -571,8 +573,8 @@ impl Snapshot {
     }
 
     /// Visits the log from [`Snapshot::base`] in page aligned pieces of one or
-    /// more whole blocks. The last one may contain stale bytes after
-    /// [`Snapshot::end`].
+    /// more whole blocks. The last one may contain bytes after
+    /// [`Snapshot::end`] that do not belong to the clip.
     ///
     /// The next piece is read while `f` works on the one before. A drive is
     /// faster with few large requests, and often the clip goes to the drive that
@@ -620,14 +622,14 @@ impl Snapshot {
     ) -> io::Result<usize> {
         let room = piece.len() / BLOCK_SIZE;
         let bytes = |at: usize, count: usize| at * BLOCK_SIZE..(at + count) * BLOCK_SIZE;
-        // Where neighbours on the disk go, as place in `piece`, slot and count.
+        // Neighbours on the disk, read at once: place in `piece`, slot, count.
         let mut runs: Vec<(usize, u32, usize)> = Vec::new();
         let mut filled = 0;
         for block in self.blocks.iter().skip(first).take(room) {
             match &*block.place.read().unwrap() {
                 Place::Ram(buf) => piece[bytes(filled, 1)].copy_from_slice(buf),
-                // The slot belongs to the block as long as this snapshot does,
-                // so reading it does not need the lock.
+                // This snapshot keeps the block, and the block keeps its slot,
+                // so the read below does not need the lock.
                 Place::Disk(disk) => match runs.last_mut() {
                     Some((at, slot, count))
                         if *at + *count == filled && *slot + *count as u32 == disk.slot =>
@@ -696,7 +698,7 @@ mod tests {
         (0..len).map(|i| (frame as usize * 31 + i * 7) as u8).collect()
     }
 
-    /// Feeds `frames` frames with a key frame every 120, running spill jobs.
+    /// Pushes the frames of `range`, every 120th a key frame, and runs jobs.
     fn feed(ring: &mut Ring, store: Option<&MemoryStore>, range: std::ops::Range<i64>, len: usize) {
         for n in range {
             let data = payload(n, len);

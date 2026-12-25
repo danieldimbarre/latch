@@ -72,7 +72,7 @@ pub fn show(app: &mut App, ui: &mut Ui, state: &State) {
     }
     ui.add_space(20.0);
 
-    // New, removed or swapped tracks have no counterpart in what is recorded.
+    // If the number of tracks differs, they cannot be matched to the recording.
     let same = state.config.audio.tracks.len() == app.draft.audio.tracks.len();
     let mut remove = None;
     for i in 0..app.draft.audio.tracks.len() {
@@ -155,7 +155,7 @@ fn track(
     let band = ui.painter().add(Shape::Noop);
     let half = half(ui);
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 73.0), Sense::hover());
-    // An open track is set apart by its ground instead of a line.
+    // A line separates the tracks. An open one has a background instead.
     if app.track != Some(index) && (index == 0 || app.track != Some(index - 1)) {
         line(ui, rect.top());
     }
@@ -225,7 +225,8 @@ fn track(
     remove
 }
 
-/// 0 to 200 %, with the original volume in the middle.
+/// The slider goes from 0 to 200 %, with the original volume in the middle. Up
+/// to 400 % can be typed.
 fn volume(ui: &mut Ui, track: &mut Track, place: Rect, id: Id) {
     let percent = (track.gain * 100.0).round();
     let moved = slider(
@@ -317,7 +318,7 @@ fn kind(ui: &mut Ui, source: &mut Source) {
     }
 }
 
-/// The programs that make sound now, and the one in use even if it is closed.
+/// The programs with an audio session, and the chosen one even if it is closed.
 fn programs(ui: &mut Ui, app: &mut String, label: &str, none: Option<&str>, state: &State) {
     let mut names: Vec<&String> = state.audio_apps.iter().collect();
     if !app.is_empty() && !names.iter().any(|n| n.eq_ignore_ascii_case(app)) {

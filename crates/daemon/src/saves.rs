@@ -1,12 +1,11 @@
-//! Lets long clips take turns on the disk.
+//! A queue that writes its clips one at a time.
 //!
-//! A clip of twenty minutes is a copy of gigabytes. Eight of them at once took
-//! more than two minutes each, because they shared the speed of one drive. Now
-//! the first one is written alone. Whoever presses the key again meanwhile gets
-//! one more clip that ends at the last press, not one for every press.
+//! Several long copies at once share the speed of one drive. So a clip waits
+//! until the one before it is written. Key presses in that time become one more
+//! clip, which ends at the last press, as long as nothing gets lost.
 //!
-//! Until the first one has made it, the oldest waiting clip stays. It is what
-//! still shows the first press if writing fails.
+//! The oldest waiting clip stays until the running one is saved. If writing
+//! fails, it still shows the moment of the first press.
 
 use std::{
     collections::VecDeque,
@@ -30,7 +29,7 @@ pub struct ClipRequest {
 pub type Saved = Result<PathBuf, String>;
 pub type Done = Box<dyn FnOnce(Saved) + Send>;
 
-/// What a clip shows, and for whom.
+/// What a clip shows, and the request for it.
 #[derive(Clone, Debug)]
 pub struct Span {
     pub request: ClipRequest,
@@ -41,7 +40,7 @@ pub struct Span {
 
 impl Span {
     /// Whether `later` can take the place of this waiting clip. Nothing may get
-    /// lost, so `earlier` has to show what only this one would have shown.
+    /// lost, so `earlier` has to show the part that `later` does not.
     fn gives_way_to(&self, later: &Span, earlier: &Span) -> bool {
         earlier.request == self.request
             && self.request == later.request
@@ -87,14 +86,14 @@ impl State {
         }
     }
 
-    /// Hands the callbacks of a waiting clip to the one behind it.
+    /// Removes a waiting clip and hands its callbacks to the one behind it.
     fn join(&mut self, at: usize) {
         if let Some(clip) = self.waiting.remove(at) {
             self.waiting[at].done.extend(clip.done);
         }
     }
 
-    /// The clip to write next, after `written` has been saved.
+    /// The clip to write next. `written` is the clip before, if it was saved.
     fn next(&mut self, written: Option<&Span>) -> Option<Clip> {
         while let (Some(written), Some(first), Some(second)) =
             (written, self.waiting.front(), self.waiting.get(1))

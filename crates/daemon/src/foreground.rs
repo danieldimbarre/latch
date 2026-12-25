@@ -1,4 +1,4 @@
-//! What the user is doing right now.
+//! Which program is active, and whether it covers its monitor.
 
 use std::{ffi::c_void, path::PathBuf};
 
@@ -63,8 +63,8 @@ pub fn is_fullscreen() -> bool {
     }
 }
 
-/// A file name for the active program: its product description, such as
-/// "Counter-Strike 2", or the name of the executable.
+/// A file name for the active program: its description or, if it has none, the
+/// name of the executable.
 pub fn program() -> String {
     let Some(path) = path() else { return "Desktop".into() };
     let stem = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();

@@ -1,4 +1,4 @@
-//! Small, allocation-free edits that turn encoder output into MP4 samples.
+//! Turns encoder output into MP4 samples and decoder configurations.
 
 use latch_core::media::VideoCodec;
 
@@ -50,7 +50,7 @@ fn obu(data: &[u8]) -> Option<(u8, usize, &[u8])> {
     Some((header >> 3 & 15, at + len, data.get(at..at.checked_add(len)?)?))
 }
 
-/// The part of an AV1 temporal unit that belongs into a sample. The container
+/// The part of an AV1 temporal unit that belongs in a sample. The container
 /// already separates temporal units, so the delimiter is dropped.
 pub fn av1_sample(unit: &[u8]) -> &[u8] {
     match obu(unit) {

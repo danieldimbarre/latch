@@ -1,7 +1,8 @@
-//! Moving pictures that are about as hard to encode as a game.
+//! Moving pictures that no encoder gets for free. A game makes even larger
+//! files.
 
-/// How far the picture moves from one frame to the next. Even, because chroma
-/// has half the resolution.
+/// How far the picture moves from one frame to the next. Even, because most
+/// formats keep the colour in half the resolution.
 const STEP: (usize, usize) = (6, 2);
 /// A mask for the strength of the grain.
 const GRAIN: u32 = 15;
@@ -24,7 +25,7 @@ fn noise(x: usize, y: usize, size: usize, seed: u32) -> i32 {
     (top * (size - fy) + bottom * fy) / (size * size)
 }
 
-/// A landscape in NV12, large enough for every frame to show another part.
+/// Blue, green and red, large enough for every frame to show another part.
 pub struct Picture {
     pub width: usize,
     pub height: usize,
@@ -53,9 +54,8 @@ impl Picture {
         Self { width, height, stride, pixels }
     }
 
-    /// Frame `index` in NV12 without padding. Every frame has its own grain:
-    /// light and leaves in a game never repeat either, and that is what costs
-    /// an encoder most.
+    /// Frame `index` in BGRA. Every frame has its own grain, because detail
+    /// that never repeats costs an encoder most.
     pub fn frame(&self, index: usize) -> Vec<u8> {
         let (left, top) = (STEP.0 * index, STEP.1 * index);
         let mut out = Vec::with_capacity(self.width * self.height * 4);

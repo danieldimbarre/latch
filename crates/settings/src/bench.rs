@@ -212,7 +212,8 @@ fn finished(app: &mut App, ui: &mut Ui, state: &State, report: &Report) -> bool 
     }
 
     let best = (new.video.codec, new.video.encoder);
-    // One line per codec, and the way that is not used behind "Avançado".
+    // The direct path of every codec, and the recommended one. The others are
+    // in the advanced section.
     let own = |t: &&Trial| t.path == EncoderPath::Auto || (t.codec, t.path) == best;
     let main: Vec<_> = report.trials.iter().filter(own).cloned().collect();
     table(ui, &main, Some(best));
@@ -282,8 +283,8 @@ fn row(ui: &mut Ui, title: &str, rest: impl FnOnce(&mut Ui, eframe::egui::Pos2))
     rest(ui, pos2(rect.left() + left, middle));
 }
 
-/// How much slower a game gets, in words that do not claim more than was
-/// measured.
+/// How much slower a game gets. The test repeats it within 0.2 percentage
+/// points.
 fn loss(speed: &Speed) -> String {
     match speed.game.map(|loss| (loss * 1000.0).round() as u32) {
         None => "não medida".into(),

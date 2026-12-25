@@ -53,7 +53,7 @@ pub struct Packet<'a> {
 
 /// Start of a session on the Windows performance counter, in units of 100 ns.
 /// Audio devices stamp their packets with this clock, so audio and video share
-/// a timeline without any further synchronisation.
+/// a timeline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Epoch(pub i64);
 

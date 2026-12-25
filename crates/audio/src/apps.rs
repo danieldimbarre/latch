@@ -24,8 +24,8 @@ pub struct Process {
 }
 
 impl Process {
-    /// Finds the root of the process tree that runs `name`. Discord and
-    /// browsers play sound in a child process, which is part of that tree.
+    /// Finds the root of the process tree that runs `name`. Browsers and chat
+    /// programs play sound in a child process, which is part of that tree.
     pub fn find(name: &str) -> Option<Self> {
         let all = snapshot();
         let matches = |pid: u32| all.iter().any(|p| p.0 == pid && p.2.eq_ignore_ascii_case(name));

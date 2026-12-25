@@ -2,9 +2,8 @@
 //! uses. Calling the driver's runtime directly avoids shipping the dispatcher
 //! and needs neither CMake nor libclang to build.
 //!
-//! The headers use 4 byte packing for some structures. The assertions at the
-//! end hold values printed by a C program compiled against the official
-//! headers, API 2.17.
+//! The headers use 4 byte packing for some structures. The assertions below
+//! hold the values that a C compiler gives for the official headers, API 2.17.
 
 #![allow(non_snake_case)]
 
@@ -344,8 +343,8 @@ pub const WRN_DEVICE_BUSY: i32 = 2;
 
 macro_rules! runtime {
     ($($name:ident: fn($($arg:ty),*)),* $(,)?) => {
-        /// Entry points of the loaded runtime. The library is never unloaded:
-        /// it owns worker threads and unloading it is not worth the risk.
+        /// Entry points of the loaded runtime. The library is never unloaded
+        /// because it owns worker threads.
         #[derive(Clone, Copy)]
         pub struct Runtime {
             $(pub $name: unsafe extern "C" fn($($arg),*) -> i32,)*

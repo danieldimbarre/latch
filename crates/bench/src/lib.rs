@@ -1,13 +1,12 @@
 //! Finds the best configuration for a PC by trying everything it can do.
 //!
 //! Every way to reach every video encoder runs three times: as fast as it can,
-//! at the speed of the recording, and next to a stand-in for a game that wants
-//! the whole GPU. What counts most is the last one: how much slower the game
-//! gets, and whether the recording keeps up.
+//! at the speed of the recording, and next to a synthetic game that fills the
+//! GPU. The last run counts most: how much slower the game gets, and whether
+//! the recording keeps up.
 //!
-//! This is a program of its own. A driver that crashes takes nothing with it,
-//! the numbers contain no foreign work, and neither the daemon nor the settings
-//! window has to carry it.
+//! This is a program of its own. If a driver crashes, the recording goes on,
+//! and the measured processor time contains no other work.
 
 mod advice;
 mod cycles;
@@ -83,7 +82,7 @@ pub enum Step {
     Disk,
 }
 
-/// Tries everything. Takes about 30 seconds.
+/// Tries everything. This takes several seconds per encoder.
 pub fn run(config: &Config, tell: &mut dyn FnMut(Event)) {
     let last = match measure(config, tell) {
         Ok(report) => Event::Done(Box::new(report)),

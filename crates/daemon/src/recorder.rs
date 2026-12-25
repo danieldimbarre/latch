@@ -45,19 +45,20 @@ const HEARTBEAT: i64 = TICKS_PER_SECOND / 2;
 /// Longest wait for a change on the screen. Saving a clip and stopping are
 /// noticed only after it.
 const PATIENCE: Duration = Duration::from_millis(100);
-/// Time between two looks for a monitor that is missing.
+/// Time between two looks for a monitor that is missing. A picture that stays
+/// away for longer than this is reported as an error.
 const SEARCH: Duration = Duration::from_secs(5);
-/// Seconds after which everything that only the start needed is loaded.
+/// Seconds after which the start is over and its memory can be given back.
 const SETTLED: i64 = 10;
 /// What helps when a laptop starts Latch on the wrong GPU.
 const OTHER_GPU: &str = "o Windows abriu o Latch na outra placa de vídeo. Em Configurações, \
     Tela, Elementos gráficos, escolha economia de energia para o Latch";
-/// Clips up to this size do not wait for longer ones. They take about a second.
+/// Clips up to this size are quick to write and do not wait for longer ones.
 const SHORT: u64 = 256 * MB;
 /// Blocks of one megabyte that may wait for the disk.
 const BACKLOG: usize = 8;
 
-/// State shared by the threads of one recording.
+/// State shared by the threads of one recorder.
 struct Shared {
     ring: Mutex<Ring>,
     jobs: mpsc::Sender<SpillJob>,
@@ -72,7 +73,7 @@ struct Shared {
     sound: AtomicI64,
     /// Number of saves that wait for the recording to reach the key press.
     waiting: AtomicU32,
-    /// Clips that are being written. Short ones do not wait for long ones.
+    /// The queues of clips to write. Short clips do not wait for long ones.
     short: Saves,
     long: Saves,
 }
@@ -298,8 +299,8 @@ impl Recorder {
         request: ClipRequest,
         done: impl FnOnce(Result<PathBuf, String>) + Send + 'static,
     ) {
-        // The clip ends at the moment of the key press, not when the encoder
-        // or this thread gets around to it. Its name tells the same moment.
+        // The clip ends at the key press, and its name shows that moment. The
+        // time is read here, because the thread below starts later.
         let now = self.shared.epoch.ticks(counter());
         let pressed = Instant::now();
         let stem = clip::stem(&request.name);
@@ -321,8 +322,8 @@ impl Recorder {
 impl Drop for Recorder {
     fn drop(&mut self) {
         self.stop();
-        // The writer ends once the last sender is gone. A running save holds
-        // on to `shared` until it is done, so do not wait for it here.
+        // The writer ends once the last sender is gone. A running save keeps
+        // `shared` until it is done, so do not wait for the writer here.
         self.io.take();
     }
 }
@@ -404,12 +405,12 @@ fn write_clip(shared: &Shared, clip: &Clip) -> Saved {
     Ok(path)
 }
 
-/// Moves blocks to disk until the recording is gone. While that fails, they
+/// Moves blocks to disk until the recorder is gone. While that fails, they
 /// stay in memory and the replay gets as short as the second limit asks.
 ///
 /// Writes give way to other programs. On a disk that is busy all the time, like
-/// on a loading screen, that leaves one or two per second, so they stop doing it
-/// when too many blocks wait in memory.
+/// on a loading screen, too few get through. So they stop giving way when too
+/// many blocks wait in memory.
 fn write_blocks(
     store: &dyn BlockStore,
     queue: &mpsc::Receiver<SpillJob>,
@@ -440,8 +441,9 @@ fn write_blocks(
     }
 }
 
-/// Starting the graphics driver touches more than 100 MB that are never used
-/// again. This hands them back; whatever is needed after all returns by itself.
+/// Starting the graphics driver takes a lot of memory that is not used again.
+/// This gives it back to Windows. Pages that are still needed return by
+/// themselves.
 fn release_startup_memory() {
     // SAFETY: only affects which pages are resident.
     let _ = unsafe { K32EmptyWorkingSet(GetCurrentProcess()) };
@@ -467,8 +469,8 @@ fn ram_budget(config: &Config, used: u64) -> u64 {
     }
 }
 
-/// Wakes up once per frame. Frames that were missed are skipped, so a hiccup
-/// never makes later frames late.
+/// Wakes up once per frame. Frames that were missed are skipped, so one delay
+/// does not make later frames late.
 struct Ticker {
     timer: HANDLE,
     epoch: Epoch,
@@ -539,13 +541,13 @@ impl Drop for Ticker {
     }
 }
 
-/// Finds the moment at which Windows hands over pictures.
+/// Finds the best moment of a frame to ask Windows for a picture.
 ///
-/// While a game fills the GPU, Windows may keep pictures back for two or three
+/// While a game uses the whole GPU, Windows may keep pictures back for several
 /// refreshes of the monitor. How often depends on the moment of each frame at
-/// which they are asked for: from almost never to two in five. The good moment
-/// differs from one recording to the next, and what decides it is not known. So
-/// when pictures get lost, every moment has a try and the best one stays.
+/// which they are asked for. The best moment differs from one recording to the
+/// next, and what decides it is not known. So when pictures get lost, every
+/// moment is tried and the best one stays.
 #[derive(Default)]
 struct Moments {
     frames: u32,
@@ -586,7 +588,7 @@ impl Moments {
         if self.tried.len() < Self::COUNT {
             return Some((self.base + self.tried.len()) % Self::COUNT);
         }
-        // The neighbours count too: the middle of a good stretch is safer than
+        // The neighbours count too: the middle of a good range is safer than
         // its edge.
         let tried = std::mem::take(&mut self.tried);
         self.rest = Self::REST;
@@ -609,7 +611,7 @@ struct VideoThread<'a> {
     /// Fixed for the whole recording. A game that changes the resolution is
     /// scaled, because one clip can only have one size.
     size: Option<(u32, u32)>,
-    /// Whether the headers of the present encoder are known.
+    /// Whether the headers of the current encoder are known.
     settled: bool,
 }
 
@@ -640,8 +642,8 @@ impl<'a> VideoThread<'a> {
         }
     }
 
-    /// Records with one GPU device until the recording stops or the device is
-    /// lost.
+    /// Records one monitor with one GPU device until the recording stops, the
+    /// device is lost or another monitor has to be recorded.
     fn record(&mut self) -> Result<(), String> {
         let mut target =
             Target::open(&self.config.capture.monitor).map_err(|e| format!("captura: {e}"))?;
@@ -688,8 +690,8 @@ impl<'a> VideoThread<'a> {
                 }
                 self.balance();
             }
-            // The chosen monitor was off when the recording started, or came back
-            // after another one had to stand in for it.
+            // There is no picture, or this monitor only replaces the chosen
+            // one. Start again if another monitor should be recorded.
             let absent = capture.is_none() || !target.is(&self.config.capture.monitor);
             if absent && Instant::now() >= search {
                 search = Instant::now() + SEARCH;
@@ -730,8 +732,8 @@ impl<'a> VideoThread<'a> {
                 self.config.capture.skip_static && self.shared.waiting.load(Relaxed) == 0;
             let patience = if may_skip { PATIENCE } else { Duration::ZERO };
             let mut new = false;
-            // Without a free surface the GPU is far behind. Skipping the frame
-            // is the only thing that helps it.
+            // Without a free surface the GPU is far behind. No new picture is
+            // taken then, so that it can catch up.
             if let (Some(source), Some(surface)) = (&mut capture, encoder.free_surface()) {
                 let mut pictures = 0;
                 match source.grab(surface, patience) {
@@ -867,7 +869,7 @@ mod tests {
         let mut moments = Moments::default();
         assert_eq!(window(&mut moments, Moments::TOO_MANY - 1), None);
         // The seventh moment is good by itself, but only by luck: its neighbours
-        // are bad. The third lies in the middle of a good stretch.
+        // are bad. The fourth lies in the middle of a good range.
         let lost = [25, 9, 2, 1, 3, 20, 0, 30];
         for (i, lost) in lost.into_iter().enumerate() {
             let next = window(&mut moments, lost);

@@ -16,6 +16,7 @@ use windows::{
     core::{Interface, Result},
 };
 
+/// Turns pictures of the screen into what the encoder reads.
 pub struct Processor {
     device: ID3D11VideoDevice,
     context: ID3D11VideoContext1,
@@ -34,7 +35,7 @@ pub struct Processor {
 }
 
 /// Fits `from` into `to`, centred, keeping the aspect ratio. Edges are even
-/// because chroma has half the resolution.
+/// because the usual formats have one colour for four pixels.
 fn fit(from: (u32, u32), to: (u32, u32)) -> RECT {
     let scale = (to.0 as f64 / from.0 as f64).min(to.1 as f64 / from.1 as f64);
     let size = |v: u32, limit: u32| ((v as f64 * scale / 2.0).round() as u32 * 2).min(limit);
@@ -473,7 +474,7 @@ mod tests {
         for (value, wanted) in points.iter().zip([16, 235, 126, 16]) {
             assert!(value.abs_diff(wanted) <= 3, "{points:?}");
         }
-        // A cursor that hangs over an edge shows the part that is left.
+        // A cursor that hangs over an edge shows only the part inside.
         let hang = |x: i32, y: i32| {
             let area = RECT { left: x, top: y, right: x + 32, bottom: y + 32 };
             let cursor = Some((processor.input(&shape).unwrap(), area));

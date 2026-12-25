@@ -32,9 +32,8 @@ pub struct Capture {
     pub fps: u32,
     pub cursor: bool,
     /// Skip frames that did not change instead of encoding a repeat. This saves
-    /// a third of the CPU time on a still desktop and nothing while a game shows
-    /// new frames all the time. The file then has a variable frame rate, which
-    /// some editors dislike.
+    /// CPU time on a still desktop. The file then has a variable frame rate,
+    /// which some editors do not handle well.
     pub skip_static: bool,
 }
 
@@ -67,7 +66,6 @@ pub enum Quality {
 
 impl Quality {
     /// Quantiser in the codec's own scale: 0..=255 for AV1, 0..=51 otherwise.
-    /// The steps were matched by VMAF on game footage.
     pub fn quantiser(self, codec: Codec) -> u16 {
         match (codec, self) {
             (Codec::Av1, Quality::Economy) => 130,
@@ -86,7 +84,7 @@ impl Quality {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum EncoderPath {
-    /// The interface of the GPU vendor, or Windows where there is none.
+    /// The interface of the GPU vendor. The one of Windows is the fallback.
     Auto,
     /// The interface of Windows.
     Windows,
@@ -132,6 +130,8 @@ pub struct Video {
     pub codec: Codec,
     pub encoder: EncoderPath,
     pub quality: Quality,
+    /// Ten bits per colour instead of eight, where the encoder can do it. A
+    /// better quality costs games less than this.
     pub ten_bit: bool,
     /// The colour of every pixel instead of every fourth. Only HEVC can do it,
     /// and not every player opens such a file.
@@ -158,9 +158,10 @@ pub enum BufferMode {
 pub struct Buffer {
     pub mode: BufferMode,
     pub seconds: u32,
-    /// Upper bound for the whole buffer in megabytes.
+    /// Limit for the whole buffer in megabytes.
     pub max_mb: u32,
-    /// Hybrid: the most memory the buffer may use.
+    /// Hybrid: the most memory the buffer may use. The disk mode has the same
+    /// limit while the disk cannot be used.
     pub ram_mb: u32,
     /// Hybrid: physical memory that is left free for games.
     pub keep_free_mb: u32,
@@ -238,7 +239,7 @@ pub struct Hotkeys {
 #[serde(rename_all = "lowercase")]
 pub enum RecordWhen {
     Always,
-    /// Only while a window covers the whole captured monitor.
+    /// Only while the active window covers its whole monitor.
     Fullscreen,
 }
 
@@ -397,8 +398,8 @@ impl Config {
             || folder(self) != folder(new)
     }
 
-    /// What of `new` can be used without a new recording. The rest stays as it
-    /// is, so that nobody loses a buffer by switching a sound off.
+    /// The part of `new` that works without a new recording. The rest stays as
+    /// it is, so that a small change does not empty the buffer.
     pub fn harmless(&self, new: &Self) -> Self {
         let mut config = self.clone();
         (config.hotkeys, config.behaviour) = (new.hotkeys.clone(), new.behaviour.clone());
@@ -413,7 +414,9 @@ impl Config {
                 config = more;
             }
         }
-        // A new track or source waits, but volumes do not have to wait with it.
+        // A new source, or a track switched on or off, has to wait. Names and
+        // volumes of tracks with the same source do not, unless the number of
+        // tracks changes.
         if config.audio.tracks != new.audio.tracks
             && config.audio.tracks.len() == new.audio.tracks.len()
         {

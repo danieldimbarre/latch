@@ -16,7 +16,7 @@ fn payload(track: u8, n: i64) -> Vec<u8> {
     (0..len).map(|i| (track as usize * 101 + n as usize * 31 + i * 7) as u8).collect()
 }
 
-/// Video and one audio track. Audio runs ahead, as it does behind B-frames.
+/// Video and one audio track. Audio runs ahead, as when B-frames delay video.
 fn record(frames: i64) -> Snapshot {
     let mut ring = Ring::new(Limits { seconds: 10, max_bytes: u64::MAX }, 0, false);
     let mut audio = 0;
@@ -34,7 +34,7 @@ fn record(frames: i64) -> Snapshot {
     ring.snapshot(ring.last_video_dts(), 10).unwrap()
 }
 
-/// The body of the first box at `path`, searching depth first.
+/// The body of the box at `path`, with the first match on every level.
 fn find<'a>(data: &'a [u8], path: &[&[u8; 4]]) -> &'a [u8] {
     let mut at = 0;
     while at + 8 <= data.len() {

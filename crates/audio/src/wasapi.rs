@@ -32,7 +32,8 @@ const FORMAT: WAVEFORMATEX = WAVEFORMATEX {
     cbSize: 0,
 };
 
-/// Requested buffer, in units of 100 ns. Long enough to survive a hiccup.
+/// Requested buffer, in units of 100 ns. It is long in case a read comes late,
+/// but Windows keeps much less for the sound of an application.
 const BUFFER: i64 = 5_000_000;
 
 pub struct Stream {
@@ -98,15 +99,16 @@ impl Stream {
         }
     }
 
-    /// Records a microphone. An empty id means the default one for calls.
+    /// Records a microphone. An empty or unknown id means the default one for
+    /// calls.
     pub fn microphone(id: &str) -> Result<Self> {
         // SAFETY: `mix` is freed after its last use.
         unsafe {
             let client: IAudioClient = endpoint(id)?.Activate(CLSCTX_ALL, None)?;
             let mix = client.GetMixFormat()?;
             let (rate, channels) = ((*mix).nSamplesPerSec, (*mix).nChannels as usize);
-            // The native format keeps Windows from inserting a resampler. The
-            // shared mode mix format is always 32 bit float.
+            // The native format keeps Windows from inserting a resampler. A mix
+            // format with 32 bits is always float.
             let result = if rate == SAMPLE_RATE && (*mix).wBitsPerSample == 32 {
                 Self::start(client, 0, mix, channels)
             } else {
