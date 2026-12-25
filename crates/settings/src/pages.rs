@@ -468,7 +468,7 @@ fn video(app: &mut App, ui: &mut Ui, state: &State) {
             segments(ui, &mut video.encoder, &options, |_| true);
         });
         let known = unknown || state.full_colour;
-        let full = known && video.codec == Codec::Hevc && video.encoder == EncoderPath::Auto;
+        let full = known && video.allows_full_colour();
         let hint = if full && video.full_colour && common {
             "A placa recusou com estas opções. Está gravando com a cor comum."
         } else if full {
@@ -487,7 +487,7 @@ fn video(app: &mut App, ui: &mut Ui, state: &State) {
                 video.full_colour = on;
             }
         });
-        let ten = video.codec != Codec::H264;
+        let ten = video.allows_ten_bit();
         let hint = if !ten {
             "Não existe em H.264."
         } else if video.ten_bit && eight {

@@ -36,7 +36,7 @@ pub struct Bench {
 
 impl Bench {
     pub fn start(ctx: &Context, config: &Config, state: &State) -> Self {
-        let mut config = config.clone();
+        let mut config = shown(config);
         if config.save.dir.as_os_str().is_empty() {
             config.save.dir = state.clip_folder.clone().into();
         }
@@ -91,6 +91,16 @@ impl Drop for Bench {
             let _ = child.wait();
         }
     }
+}
+
+/// The draft as the video page shows it. A wish that the codec cannot fulfil
+/// stays in the draft, but the page shows it as off.
+fn shown(draft: &Config) -> Config {
+    let mut config = draft.clone();
+    let video = &mut config.video;
+    video.ten_bit &= video.allows_ten_bit();
+    video.full_colour &= video.allows_full_colour();
+    config
 }
 
 fn spawn(config: &Config) -> io::Result<Child> {
@@ -182,7 +192,7 @@ fn running(ui: &mut Ui, bench: &Bench) -> bool {
 }
 
 fn finished(app: &mut App, ui: &mut Ui, state: &State, report: &Report) -> bool {
-    let new = advise(report, &app.draft);
+    let new = advise(report, &shown(&app.draft));
     if report.trials.iter().all(|t| t.result.is_err()) {
         headline(ui, &[("Nenhum codec ", false), ("funcionou nesta placa", true)]);
         ui.add_space(20.0);
@@ -341,5 +351,25 @@ fn words(change: Change, from: &Config, to: &Config) -> (&'static str, String, S
             both("Memória livre para jogos", &|c| size(c.buffer.keep_free_mb as f64))
         }
         Change::Limit => both("Tamanho máximo do replay", &|c| size(c.buffer.max_mb as f64)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_wishes_that_the_window_shows_are_tested() {
+        let mut config = Config::default();
+        (config.video.ten_bit, config.video.full_colour) = (true, true);
+        let mut wishes = |codec, encoder| {
+            (config.video.codec, config.video.encoder) = (codec, encoder);
+            let video = shown(&config).video;
+            (video.ten_bit, video.full_colour)
+        };
+        assert_eq!(wishes(Codec::Hevc, EncoderPath::Auto), (true, true));
+        assert_eq!(wishes(Codec::Hevc, EncoderPath::Windows), (true, false));
+        assert_eq!(wishes(Codec::Av1, EncoderPath::Auto), (true, false));
+        assert_eq!(wishes(Codec::H264, EncoderPath::Auto), (false, false));
     }
 }

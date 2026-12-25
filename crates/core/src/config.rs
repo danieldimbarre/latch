@@ -122,6 +122,16 @@ impl Video {
         // Encoders want even sizes.
         self.resolution.size().unwrap_or((screen.0 & !1, screen.1 & !1))
     }
+
+    /// Whether ten bits per colour exist with this codec.
+    pub fn allows_ten_bit(&self) -> bool {
+        self.codec != Codec::H264
+    }
+
+    /// Whether full colour exists with this codec and this way to the GPU.
+    pub fn allows_full_colour(&self) -> bool {
+        self.codec == Codec::Hevc && self.encoder == EncoderPath::Auto
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
