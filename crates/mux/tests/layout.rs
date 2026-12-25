@@ -5,7 +5,7 @@ use latch_core::{
     media::{
         AudioFormat, Packet, TICKS_PER_AUDIO_SAMPLE, TICKS_PER_SECOND, VideoCodec, VideoFormat,
     },
-    ring::{Limits, PAGE, Ring, Snapshot},
+    ring::{Limits, PAGE, Ring, Sample, Snapshot},
 };
 use latch_mux::{Movie, header};
 
@@ -52,42 +52,63 @@ fn words(body: &[u8]) -> Vec<u32> {
     body.as_chunks().0.iter().map(|c| u32::from_be_bytes(*c)).collect()
 }
 
-/// Expands the sample tables into the file range of every sample.
-fn samples(stbl: &[u8]) -> Vec<(usize, usize)> {
+/// Expands the sample tables into the file range of every sample. A `wide` file
+/// has offsets of 64 bits.
+fn samples(stbl: &[u8], wide: bool) -> Vec<(u64, u32)> {
     let sizes = words(find(stbl, &[b"stsz"]));
-    let offsets = words(find(stbl, &[b"stco"]));
+    let table = find(stbl, &[if wide { b"co64" } else { b"stco" }]);
+    let offsets: Vec<u64> = if wide {
+        table[8..].as_chunks().0.iter().map(|c| u64::from_be_bytes(*c)).collect()
+    } else {
+        words(&table[8..]).into_iter().map(u64::from).collect()
+    };
+    assert_eq!(offsets.len(), words(table)[1] as usize);
     let runs = words(find(stbl, &[b"stsc"]));
     let mut out = Vec::new();
-    for chunk in 1..=offsets[1] {
+    for (chunk, mut at) in (1..).zip(offsets) {
         let run = runs[2..].as_chunks::<3>().0.iter().rfind(|r| r[0] <= chunk).unwrap();
-        let mut at = offsets[1 + chunk as usize] as usize;
         for _ in 0..run[1] {
-            let len = sizes[3 + out.len()] as usize;
+            let len = sizes[3 + out.len()];
             out.push((at, len));
-            at += len;
+            at += len as u64;
         }
     }
     assert_eq!(out.len() as u32, sizes[2]);
     out
 }
 
-#[test]
-fn every_sample_is_where_the_tables_say() {
-    let video = VideoFormat {
+/// The tracks of a file with one video and one audio track.
+fn traks(file: &[u8]) -> [&[u8]; 2] {
+    let moov = find(file, &[b"moov"]);
+    let video = find(moov, &[b"trak"]);
+    let after = moov.windows(4).position(|w| w == b"trak").unwrap() + 4 + video.len();
+    [video, find(&moov[after..], &[b"trak"])]
+}
+
+fn av1() -> VideoFormat {
+    VideoFormat {
         codec: VideoCodec::Av1,
         width: 1920,
         height: 1080,
         ten_bit: false,
         full_colour: false,
         headers: vec![0x0a, 6, 0, 0, 0, 0x4a, 0, 0],
-    };
-    let audio = [AudioFormat {
+    }
+}
+
+fn aac() -> AudioFormat {
+    AudioFormat {
         name: "Microfone".into(),
         sample_rate: 48_000,
         channels: 2,
         bitrate: 160_000,
         specific_config: vec![0x11, 0x90],
-    }];
+    }
+}
+
+#[test]
+fn every_sample_is_where_the_tables_say() {
+    let (video, audio) = (av1(), [aac()]);
     let snapshot = record(1500);
     let movie =
         Movie { video: &video, audio: &audio, frame_ticks: FRAME, created: 0, title: "Teste" };
@@ -102,40 +123,55 @@ fn every_sample_is_where_the_tables_say() {
         .unwrap();
     file.truncate(start + snapshot.len() as usize);
 
-    let moov = find(&file, &[b"moov"]);
-    let video_trak = find(moov, &[b"trak"]);
-    let rest =
-        &moov[moov.windows(4).position(|w| w == b"trak").unwrap() - 4 + video_trak.len() + 8..];
-    let audio_trak = find(rest, &[b"trak"]);
-
-    for (track, trak) in [(0u8, video_trak), (1, audio_trak)] {
-        let table = samples(find(trak, &[b"mdia", b"minf", b"stbl"]));
+    let traks = traks(&file);
+    for (track, trak) in (0u8..).zip(traks) {
+        let table = samples(find(trak, &[b"mdia", b"minf", b"stbl"]), false);
         let source: Vec<_> = snapshot.samples.iter().filter(|s| s.track == track).collect();
         assert_eq!(table.len(), source.len());
         for ((at, len), sample) in table.into_iter().zip(source) {
             let unit = if track == 0 { FRAME } else { 1024 * TICKS_PER_AUDIO_SAMPLE };
-            assert_eq!(&file[at..at + len], &payload(track, sample.dts / unit)[..]);
+            let data = &file[at as usize..][..len as usize];
+            assert_eq!(data, payload(track, sample.dts / unit));
         }
     }
 
     // The audio edit list removes exactly the lead-in before the first frame.
-    let elst = find(audio_trak, &[b"edts", b"elst"]);
+    let elst = find(traks[1], &[b"edts", b"elst"]);
     let skip = i64::from_be_bytes(elst[16..24].try_into().unwrap());
     let first = snapshot.samples.iter().find(|s| s.track == 1).unwrap().dts;
     assert_eq!(skip, (snapshot.start - first) / TICKS_PER_AUDIO_SAMPLE);
     assert!(skip >= 1024, "the decoder has no frame to settle on");
 }
 
+/// A header is made without the data, so only the numbers have to be this large.
+#[test]
+fn a_clip_above_4_gb_has_offsets_that_fit() {
+    let (video, audio) = (av1(), [aac()]);
+    let mut snapshot = record(1500);
+    // As if several gigabytes lay between the two halves of the clip.
+    let (middle, more) = (snapshot.samples.len() / 2, 6 << 30);
+    snapshot.samples[middle..].iter_mut().for_each(|s| s.position += more);
+    snapshot.end += more;
+    let movie =
+        Movie { video: &video, audio: &audio, frame_ticks: FRAME, created: 0, title: "Teste" };
+    let head = header(&movie, &snapshot).unwrap();
+
+    // A size of one means that the real one follows the name.
+    let mdat = head.last_chunk::<16>().unwrap();
+    assert_eq!(mdat[..8], *b"\0\0\0\x01mdat");
+    assert_eq!(mdat[8..], (16 + snapshot.len()).to_be_bytes());
+
+    for (track, trak) in (0u8..).zip(traks(&head)) {
+        let table = samples(find(trak, &[b"mdia", b"minf", b"stbl"]), true);
+        let source = snapshot.samples.iter().filter(|s| s.track == track);
+        let place = |s: &Sample| s.position - snapshot.base + head.len() as u64;
+        assert!(source.map(|s| (place(s), s.len)).eq(table));
+    }
+}
+
 #[test]
 fn reordered_frames_are_all_shown() {
-    let video = VideoFormat {
-        codec: VideoCodec::Av1,
-        width: 1920,
-        height: 1080,
-        ten_bit: false,
-        full_colour: false,
-        headers: vec![0x0a, 6, 0, 0, 0, 0x4a, 0, 0],
-    };
+    let video = av1();
     let mut ring = Ring::new(Limits { seconds: 10, max_bytes: u64::MAX }, 0, false);
     // Decoding order of a key frame and two groups with three B-frames each.
     for (n, shown) in [0, 4, 2, 1, 3, 8, 6, 5, 7].into_iter().enumerate() {
