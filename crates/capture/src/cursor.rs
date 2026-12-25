@@ -84,7 +84,7 @@ impl Cursor {
         if self.multiplied {
             pixels.iter_mut().for_each(|pixel| *pixel = multiply(*pixel));
         }
-        if pixels.is_empty() {
+        if is_clear(&pixels) {
             self.texture = None;
             return Ok(());
         }
@@ -116,6 +116,11 @@ impl Cursor {
         self.size = (width as i32, height as i32);
         Ok(())
     }
+}
+
+/// Whether there is nothing to see. Some games hide the cursor with such a shape.
+fn is_clear(pixels: &[u32]) -> bool {
+    pixels.iter().all(|pixel| pixel >> 24 == 0)
 }
 
 /// Multiplies the colours of a pixel by its alpha.
@@ -188,6 +193,7 @@ fn decode(info: &DXGI_OUTDUPL_POINTER_SHAPE_INFO, data: &[u8]) -> (usize, usize,
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::Graphics::Dxgi::DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR;
 
     #[test]
     fn inverting_pixels_get_an_outline() {
@@ -223,5 +229,33 @@ mod tests {
             ..Default::default()
         };
         assert!(decode(&info, &[0; 100]).2.is_empty());
+    }
+
+    #[test]
+    fn a_cursor_without_a_pixel_is_hidden() {
+        let masked = (0..128).map(|i| if i % 4 == 3 { 0xff } else { 0 }).collect();
+        // Shapes of one row, and a byte of each that makes a pixel visible.
+        let shapes = [
+            (DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR, 1, vec![0; 128], (3, 0xff)),
+            (DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR, 1, masked, (0, 1)),
+            (
+                DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME,
+                2,
+                [[0xff; 4], [0; 4]].concat(),
+                (4, 0x80),
+            ),
+        ];
+        for (kind, rows, mut data, (at, value)) in shapes {
+            let info = DXGI_OUTDUPL_POINTER_SHAPE_INFO {
+                Type: kind.0 as u32,
+                Width: 32,
+                Height: rows,
+                Pitch: data.len() as u32 / rows,
+                ..Default::default()
+            };
+            assert!(is_clear(&decode(&info, &data).2), "{kind:?}");
+            data[at] = value;
+            assert!(!is_clear(&decode(&info, &data).2), "{kind:?}");
+        }
     }
 }
