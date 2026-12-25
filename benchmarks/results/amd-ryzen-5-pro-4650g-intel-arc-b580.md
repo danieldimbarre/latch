@@ -177,6 +177,7 @@ It is the memory of the card that both share. The more a game waits for it, the 
 | The same, graphics card at 100 % | Windows.Graphics.Capture delivered 50 to 56 fps, Desktop Duplication 41 to 59 |
 | Moving the moment of the capture when pictures are held back, card at 100 % | Lost frames out of 60 fell from 21 to 8, from 7.8 to 3.9 and from 5 to 0.7 in three recordings |
 | Keeping the picture of Windows until the next one | Half of the frames with a full card |
+| First picture of a new Desktop Duplication, still screen | Black in 30 of 30 tries on each of two monitors. The real one came 25 and 29 ms later, 36 ms at most |
 | Sleeping until the screen changes, skipping equal frames | 31 % fewer cycles on the desktop, no change in games |
 | A normal sleep of 20 ms | Can take 31 ms |
 | Asking for the picture in steps of 1 or 4 ms, or at graphics priority 7 | Same loss |
@@ -328,6 +329,23 @@ Latch uses the first pattern and starts it 3 below the quantiser of oneVPL. Agai
 |---|---|---|---|---|
 | Surface as high as the picture | 1161, 1106 | 413, 343 | 747, 744 | 666, 652 |
 | Surface rounded up to a multiple of 8 | 0.8 to 1.8 | 0.8 to 1.8 | 0.8 to 1.8 | 0.8 to 1.8 |
+
+**The real screen against its raw picture**, full colour at quantiser 21:
+
+| | Y | U | V |
+|---|---|---|---|
+| Converted | 53.0 dB | 58.7 dB | 58.7 dB |
+| Read by the encoder itself | 53.1 dB | 58.7 dB | 58.7 dB |
+
+**The film that checks a driver.** The worst block of all formats and quantisers from 21 to 32, and what mistakes with the colours would do to it. Latch refuses more than 60 or 2.5.
+
+| | Mean squared error | Change of the mean |
+|---|---|---|
+| Encoded right | 0.7 to 12.9 | 0.3 to 1.8 |
+| BT.2020 instead of BT.709 | 3.3 | 2.8 |
+| Full range instead of limited | 19.9 | 4.5 |
+| BT.601 instead of BT.709 | 15.8 | 6.0 |
+| Both of them | 60.4 | 11.1 |
 
 **A narrow game, 1100×1080 stretched to 1920×1080**, next to the game that waits for memory:
 
