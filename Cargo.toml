@@ -14,6 +14,7 @@ latch-bench = { path = "crates/bench" }
 latch-capture = { path = "crates/capture" }
 latch-core = { path = "crates/core" }
 latch-encode = { path = "crates/encode" }
+latch-intel = { path = "crates/intel" }
 latch-mux = { path = "crates/mux" }
 postcard = { version = "1.2", features = ["use-std"] }
 serde = { version = "1.0", features = ["derive"] }

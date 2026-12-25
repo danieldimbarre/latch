@@ -1472,6 +1472,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "latch-intel"
+version = "0.1.6"
+dependencies = [
+ "windows 0.101.0",
+]
+
+[[package]]
 name = "latch-mux"
 version = "0.1.6"
 dependencies = [
