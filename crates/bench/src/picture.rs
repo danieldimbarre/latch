@@ -26,11 +26,10 @@ fn noise(x: usize, y: usize, size: usize, seed: u32) -> i32 {
 
 /// A landscape in NV12, large enough for every frame to show another part.
 pub struct Picture {
-    width: usize,
-    height: usize,
+    pub width: usize,
+    pub height: usize,
     stride: usize,
-    luma: Vec<u8>,
-    chroma: Vec<u8>,
+    pixels: Vec<[u8; 3]>,
 }
 
 impl Picture {
@@ -38,7 +37,7 @@ impl Picture {
         let (width, height) = (width as usize, height as usize);
         let stride = width + STEP.0 * FRAMES;
         let rows = height + STEP.1 * FRAMES;
-        let luma = (0..rows * stride)
+        let pixels = (0..rows * stride)
             .map(|i| {
                 let (x, y) = (i % stride, i / stride);
                 // Large shapes and texture, with hard edges where one shape
@@ -46,16 +45,12 @@ impl Picture {
                 let shape = noise(x, y, 256, 1);
                 let detail = noise(x, y, 32, 2) / 2 + noise(x, y, 8, 3) / 4;
                 let edge = if shape > 128 { 40 } else { 0 };
-                (16 + shape / 3 + detail / 2 + edge).clamp(16, 235) as u8
+                let light = 16 + shape / 3 + detail / 2 + edge;
+                let tint = |seed| noise(x, y, 128, seed) / 2 - 64;
+                [3, 4, 5].map(|seed| (light + tint(seed)).clamp(0, 255) as u8)
             })
             .collect();
-        let chroma = (0..rows / 2 * stride)
-            .map(|i| {
-                let (x, y) = (i % stride / 2, i / stride);
-                (64 + noise(x, y, 64, 5 + (i % 2) as u32) / 2) as u8
-            })
-            .collect();
-        Self { width, height, stride, luma, chroma }
+        Self { width, height, stride, pixels }
     }
 
     /// Frame `index` in NV12 without padding. Every frame has its own grain:
@@ -63,20 +58,18 @@ impl Picture {
     /// an encoder most.
     pub fn frame(&self, index: usize) -> Vec<u8> {
         let (left, top) = (STEP.0 * index, STEP.1 * index);
-        let mut out = Vec::with_capacity(self.width * self.height * 3 / 2);
-        for (plane, top, rows) in
-            [(&self.luma, top, self.height), (&self.chroma, top / 2, self.height / 2)]
-        {
-            for row in top..top + rows {
-                let start = row * self.stride + left;
-                out.extend_from_slice(&plane[start..start + self.width]);
-            }
-        }
-        for (i, luma) in out[..self.width * self.height].iter_mut().enumerate() {
-            let (x, y) = ((i % self.width) as u32, (i / self.width) as u32);
-            // Patches with and without grain, two pixels wide.
-            if hash(x / 128, y / 128, 6) & 3 == 0 {
-                *luma += (hash(x / 2, y / 2, 7 + index as u32) & GRAIN) as u8;
+        let mut out = Vec::with_capacity(self.width * self.height * 4);
+        for y in 0..self.height {
+            let start = (top + y) * self.stride + left;
+            for (x, colour) in self.pixels[start..start + self.width].iter().enumerate() {
+                let (x, y) = (x as u32, y as u32);
+                // One patch in four has grain. The grain is two pixels wide.
+                let grain = match hash(x / 128, y / 128, 6) & 3 {
+                    0 => (hash(x / 2, y / 2, 7 + index as u32) & GRAIN) as u8,
+                    _ => 0,
+                };
+                out.extend(colour.map(|value| value.saturating_add(grain)));
+                out.push(255);
             }
         }
         out
@@ -99,10 +92,9 @@ mod tests {
         let picture = Picture::new(64, 32);
         assert_ne!(hash(0, 0, 6) & 3, 0, "this patch must have no grain");
         let (first, second) = (picture.frame(0), picture.frame(1));
-        assert_eq!(first.len(), 64 * 32 * 3 / 2);
+        assert_eq!(first.len(), 64 * 32 * 4);
         // Pixel (6, 2) moves to the corner.
-        assert_eq!(first[2 * 64 + 6], second[0]);
-        assert_eq!(first[(32 + 1) * 64 + 6], second[32 * 64]);
+        assert_eq!(first[(2 * 64 + 6) * 4..][..4], second[..4]);
     }
 
     #[test]

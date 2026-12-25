@@ -34,6 +34,7 @@ use windows::{
 };
 
 pub use duplication::Duplication;
+pub use processor::Processor;
 
 #[derive(Debug)]
 pub enum Error {

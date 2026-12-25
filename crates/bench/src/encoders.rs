@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use latch_capture::Target;
+use latch_capture::{Processor, Target};
 use latch_core::{
     config::{Codec, Config, EncoderPath},
     media::TICKS_PER_SECOND,
@@ -10,10 +10,10 @@ use latch_core::{
 use latch_encode::{Backend, Encoder, Settings, backends};
 use windows::Win32::Graphics::{
     Direct3D11::{
-        D3D11_BIND_SHADER_RESOURCE, D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC,
+        D3D11_BIND_RENDER_TARGET, D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC,
         D3D11_USAGE_DEFAULT, ID3D11Texture2D,
     },
-    Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC},
+    Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC},
 };
 
 use crate::{
@@ -41,8 +41,9 @@ pub fn run(
 ) -> Result<(Target, Vec<Trial>), String> {
     hurry();
     let target = Target::open(&config.capture.monitor).map_err(|e| e.to_string())?;
-    let size = config.video.clip_size((target.monitor.width, target.monitor.height));
-    let film = Film::new(&target, size).map_err(|e| e.to_string())?;
+    let screen = (target.monitor.width, target.monitor.height);
+    let size = config.video.clip_size(screen);
+    let film = film(&target, &Picture::new(screen.0, screen.1)).map_err(|e| e.to_string())?;
     let clock = Clock::new();
     let candidates: Vec<_> = [Codec::Av1, Codec::Hevc, Codec::H264]
         .into_iter()
@@ -67,8 +68,11 @@ pub fn run(
             full_colour: false,
             quantiser: config.video.quality.quantiser(*codec),
         };
-        let result = attempt(*backend, &target, &settings, &film, &clock);
-        if matches!(result, Err(Error::DeviceLost)) {
+        let result = attempt(*backend, &target, &settings, config.video.stretch, &film, &clock);
+        // Any call can be the first one that fails after a reset.
+        // SAFETY: a plain query.
+        let reset = || unsafe { target.device.GetDeviceRemovedReason() }.is_err();
+        if matches!(result, Err(Error::DeviceLost)) || (result.is_err() && reset()) {
             return Err("a GPU reiniciou durante o teste".into());
         }
         trials.push(Trial { codec: *codec, path, result: result.map_err(|e| e.to_string()) });
@@ -76,44 +80,41 @@ pub fn run(
     Ok((target, trials))
 }
 
-/// Frames in video memory, ready to be copied to an encoder.
-struct Film(Vec<ID3D11Texture2D>);
-
-impl Film {
-    fn new(target: &Target, (width, height): (u32, u32)) -> windows::core::Result<Self> {
-        let picture = Picture::new(width, height);
-        let desc = D3D11_TEXTURE2D_DESC {
-            Width: width,
-            Height: height,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: DXGI_FORMAT_NV12,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
-            ..Default::default()
+/// What the screen shows, in video memory like the pictures of Windows.
+fn film(target: &Target, picture: &Picture) -> windows::core::Result<Vec<ID3D11Texture2D>> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: picture.width as u32,
+        Height: picture.height as u32,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+        ..Default::default()
+    };
+    let mut frames = Vec::new();
+    for index in 0..FRAMES {
+        let frame = picture.frame(index);
+        let content = D3D11_SUBRESOURCE_DATA {
+            pSysMem: frame.as_ptr().cast(),
+            SysMemPitch: desc.Width * 4,
+            SysMemSlicePitch: 0,
         };
-        let mut textures = Vec::new();
-        for index in 0..FRAMES {
-            let frame = picture.frame(index);
-            let content = D3D11_SUBRESOURCE_DATA {
-                pSysMem: frame.as_ptr().cast(),
-                SysMemPitch: width,
-                SysMemSlicePitch: 0,
-            };
-            let mut texture = None;
-            // SAFETY: the picture has the size that the description gives.
-            unsafe { target.device.CreateTexture2D(&desc, Some(&content), Some(&mut texture))? };
-            textures.extend(texture);
-        }
-        Ok(Self(textures))
+        let mut texture = None;
+        // SAFETY: the frame has the size that the description gives.
+        unsafe { target.device.CreateTexture2D(&desc, Some(&content), Some(&mut texture))? };
+        frames.extend(texture);
     }
+    Ok(frames)
 }
 
+/// A recording that takes the way of the real one, from the picture of the
+/// screen on.
 struct Recording<'a> {
     encoder: Box<dyn Encoder>,
-    target: &'a Target,
-    film: &'a Film,
+    processor: Processor,
+    film: &'a [ID3D11Texture2D],
     fps: u32,
     frames: usize,
     /// The surface with the last picture.
@@ -127,12 +128,8 @@ impl Recording<'_> {
         // Without a free surface the encoder is behind and gets the last picture
         // again, like in the recorder.
         if let Some(surface) = self.encoder.free_surface() {
-            let source = &self.film.0[order(self.frames)];
-            // SAFETY: both textures have the same size and format.
-            unsafe {
-                self.target.context.CopyResource(&self.encoder.surfaces()[surface], source);
-                self.target.context.Flush();
-            }
+            let picture = self.processor.input(&self.film[order(self.frames)])?;
+            self.processor.convert(picture, None, surface)?;
             self.surface = surface;
         } else {
             self.repeated += 1;
@@ -158,12 +155,29 @@ fn attempt(
     backend: Backend,
     target: &Target,
     settings: &Settings,
-    film: &Film,
+    stretch: bool,
+    film: &[ID3D11Texture2D],
     clock: &Clock,
 ) -> Result<Speed, Error> {
     let encoder = backend.open(&target.device, settings)?;
-    let mut recording =
-        Recording { encoder, target, film, fps: settings.fps, frames: 0, surface: 0, repeated: 0 };
+    let processor = Processor::new(
+        &target.device,
+        &target.context,
+        (target.monitor.width, target.monitor.height),
+        0,
+        (settings.width, settings.height),
+        stretch,
+        encoder.surfaces(),
+    )?;
+    let mut recording = Recording {
+        encoder,
+        processor,
+        film,
+        fps: settings.fps,
+        frames: 0,
+        surface: 0,
+        repeated: 0,
+    };
     // The first frames wake the GPU up and are not counted.
     recording.walk(Duration::from_millis(100))?;
 
