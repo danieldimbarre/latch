@@ -2,34 +2,23 @@
 //!
 //! Intel does not document these calls, so a new driver may change what they
 //! mean. For each driver and each kind of video a short film is therefore
-//! encoded first, decoded with oneVPL and compared. This happens in a process of
-//! its own, because a misunderstanding with the driver can end the process.
-//! Whatever goes wrong later is counted too, and after three times oneVPL takes
-//! over until there is a new driver.
+//! encoded first, decoded with oneVPL and compared. Whatever goes wrong later is
+//! counted too, and after three times oneVPL takes over until there is a new
+//! driver.
 
 use std::{
     fs,
-    os::windows::process::CommandExt,
     path::{Path, PathBuf},
-    process::{Command, ExitCode, Stdio},
     sync::atomic::{AtomicBool, Ordering::Relaxed},
-    time::{Duration, Instant},
 };
 
 use latch_capture::Target;
-use latch_core::media::VideoCodec;
-use latch_encode::{Backend, INTEL_REVISION, Settings};
-use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+use latch_encode::{INTEL_REVISION, Settings, check_apart};
 
 use crate::log;
 
-/// Starts the process that encodes the film, and nothing else of Latch.
-pub const OPTION: &str = "--try-encoder";
-
 /// How often something may go wrong with one driver.
 const STRIKES: u32 = 3;
-/// Longest wait for the film. It usually takes less than two seconds.
-const PATIENCE: Duration = Duration::from_secs(20);
 
 /// What is known about one driver and one kind of video.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -106,7 +95,7 @@ impl Trust {
         trust.record.strikes += 1;
         trust.write();
         if !trust.record.passed {
-            let result = film(&target.monitor.id, settings, stop);
+            let result = check_apart(&target.monitor.id, settings, stop);
             if stop.load(Relaxed) {
                 trust.keep();
                 return None;
@@ -148,62 +137,6 @@ impl Trust {
         let text = replace(&text, &self.driver, &self.video, self.record);
         if let Err(e) = fs::write(&self.file, text) {
             log!("{}: {e}", self.file.display());
-        }
-    }
-}
-
-/// Lets another process encode the film. Returns what it says.
-fn film(monitor: &str, settings: &Settings, stop: &AtomicBool) -> Result<String, String> {
-    let Settings { width, height, fps, ten_bit, full_colour, quantiser, .. } = *settings;
-    let numbers =
-        [width, height, fps, ten_bit.into(), full_colour.into(), quantiser.into()] as [u32; 6];
-    let mut process = std::env::current_exe()
-        .and_then(|exe| {
-            Command::new(exe)
-                .args([OPTION, monitor])
-                .args(numbers.map(|n| n.to_string()))
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .creation_flags(CREATE_NO_WINDOW.0)
-                .spawn()
-        })
-        .map_err(|e| e.to_string())?;
-    let started = Instant::now();
-    while !matches!(process.try_wait(), Ok(Some(_))) {
-        if stop.load(Relaxed) || started.elapsed() > PATIENCE {
-            let _ = process.kill();
-            let _ = process.wait();
-            return Err("no answer".into());
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    let output = process.wait_with_output().map_err(|e| e.to_string())?;
-    let said = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    if output.status.success() { Ok(said) } else { Err(format!("{said} ({})", output.status)) }
-}
-
-/// The work of that process. `args` are those after [`OPTION`].
-pub fn try_encoder(mut args: impl Iterator<Item = String>) -> ExitCode {
-    let result = args.next().ok_or("no monitor".into()).and_then(|monitor| {
-        let numbers: Vec<u32> = args.map_while(|n| n.parse().ok()).collect();
-        let [width, height, fps, ten_bit, full_colour, quantiser] = numbers[..] else {
-            return Err("numbers are missing".into());
-        };
-        let (codec, quantiser) = (VideoCodec::Hevc, quantiser as u16);
-        let (ten_bit, full_colour) = (ten_bit != 0, full_colour != 0);
-        let settings = Settings { codec, width, height, fps, ten_bit, full_colour, quantiser };
-        let target = Target::open(&monitor).map_err(|e| e.to_string())?;
-        latch_encode::check(Backend::Intel, &target.device, &settings).map_err(|e| e.to_string())
-    });
-    match result {
-        Ok(error) => {
-            println!("the worst block is {error:.1} off");
-            ExitCode::SUCCESS
-        }
-        Err(e) => {
-            println!("{e}");
-            ExitCode::FAILURE
         }
     }
 }

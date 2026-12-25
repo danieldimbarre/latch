@@ -13,6 +13,7 @@ mod mf;
 mod nvenc;
 mod nvenc_sys;
 mod packager;
+mod trial;
 mod vpl;
 mod vpl_sys;
 
@@ -23,6 +24,7 @@ use latch_core::media::{VideoCodec, VideoFormat};
 /// Version of [`Backend::Intel`]. What an older one could do says nothing.
 pub use latch_intel::REVISION as INTEL_REVISION;
 pub use packager::GOP_SECONDS;
+pub use trial::{answer_check, check_apart};
 use windows::{
     Win32::Graphics::{
         Direct3D11::*,
@@ -125,7 +127,8 @@ pub trait Encoder {
     fn surfaces(&self) -> &[ID3D11Texture2D];
 
     /// The format of the input. It has fewer bits or less colour than the
-    /// settings ask for if the GPU cannot do more.
+    /// settings ask for if the GPU cannot do more. BGRA has the colour of every
+    /// pixel.
     fn input_format(&self) -> DXGI_FORMAT {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         // SAFETY: a plain query.
@@ -262,7 +265,7 @@ pub fn backends(vendor: u32) -> &'static [Backend] {
 }
 
 /// Whether [`Backend::Intel`] was made for this GPU and this codec. Before it is
-/// used, it has to pass [`check`] with the driver of the PC.
+/// used, it has to pass [`check_apart`] with the driver of the PC.
 pub fn knows_driver(vendor: u32, device: u32, codec: VideoCodec) -> bool {
     vendor == VENDOR_INTEL && codec == VideoCodec::Hevc && latch_intel::tested(device)
 }

@@ -17,6 +17,7 @@ mod trust;
 
 use std::{path::PathBuf, process::ExitCode, sync::mpsc, time::Duration};
 
+use latch_capture::Target;
 use latch_core::ipc::Request;
 use windows::Win32::System::Threading::{
     GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
@@ -78,9 +79,9 @@ fn stay_awake() {
 }
 
 fn main() -> ExitCode {
-    let mut args = std::env::args_os().skip(1).map(|arg| arg.to_string_lossy().into_owned());
-    if args.next().is_some_and(|first| first == trust::OPTION) {
-        return trust::try_encoder(args);
+    let device = |monitor: &str| Target::open(monitor).map(|target| target.device);
+    if let Some(code) = latch_encode::answer_check(device) {
+        return code;
     }
     let options = options();
     if options.close || options.uninstall {
