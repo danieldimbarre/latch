@@ -14,7 +14,7 @@ mod sound;
 mod store;
 mod tray;
 
-use std::{path::PathBuf, process::ExitCode, sync::mpsc};
+use std::{path::PathBuf, process::ExitCode, sync::mpsc, time::Duration};
 
 use latch_core::ipc::Request;
 use windows::Win32::System::Threading::{
@@ -91,9 +91,16 @@ fn main() -> ExitCode {
             None => ExitCode::FAILURE,
         };
     }
-    let Ok(server) = server::Server::new() else {
-        server::ask(&Request::OpenSettings);
-        return ExitCode::SUCCESS;
+    let mut tries = 0..50;
+    let server = loop {
+        match server::Server::new() {
+            Ok(server) => break server,
+            // Latch runs already, so this start only opens the settings.
+            Err(_) if server::ask(&Request::OpenSettings).is_some() => return ExitCode::SUCCESS,
+            // A daemon that does not answer is ending. This one takes its place.
+            Err(_) if tries.next().is_some() => std::thread::sleep(Duration::from_millis(100)),
+            Err(_) => return ExitCode::FAILURE,
+        }
     };
     let config = options.config.unwrap_or_else(|| {
         let folder = std::env::var_os("APPDATA").map_or_else(std::env::temp_dir, PathBuf::from);
