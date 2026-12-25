@@ -299,16 +299,21 @@ fn shortened(buffer: &Buffer, rate: f64) -> Option<u32> {
     (seconds < buffer.seconds).then_some(round)
 }
 
+/// Whether enough is held to judge the size of the replay in use: a minute, all
+/// of it, or most of what its limit allows.
+fn measured(buffer: &Buffer, held: u32, rate: f64) -> bool {
+    let full = (buffer.max_mb as f64 / rate * 0.75) as u32;
+    rate > 0.0 && held >= 60.min(buffer.seconds).min(full)
+}
+
 /// What the replay takes up at its full length, measured on what is held now.
 fn cost(app: &mut App, ui: &mut Ui, state: &State) {
     let (used, status) = (&state.config, &state.status);
     let buffer = &mut app.draft.buffer;
-    // Less than a minute is too little to judge, and other video settings have
-    // another bitrate.
-    let known = status.buffered_seconds >= 60.min(used.buffer.seconds)
-        && status.bitrate_kbps > 0
-        && (&used.capture, &used.video) == (&app.draft.capture, &app.draft.video);
     let per_second = status.bitrate_kbps as f64 * 1000.0 / 8.0 / (1024.0 * 1024.0);
+    // Other video settings have another bitrate.
+    let known = measured(&used.buffer, status.buffered_seconds, per_second)
+        && (&used.capture, &used.video) == (&app.draft.capture, &app.draft.video);
     let limit = buffer.max_mb as f64;
     // The buffer keeps up to 8 seconds more than the replay, if there is room.
     let total = per_second * (buffer.seconds as f64 + 8.0);
@@ -669,6 +674,18 @@ mod tests {
         // There is only no room for what the buffer keeps on top.
         assert_eq!((shortened(60, 256, 4.0), shortened(1200, 6144, 5.1)), (None, None));
         assert_eq!((shortened(60, 256, 4.4), shortened(1200, 6144, 5.2)), (Some(58), Some(1140)));
+    }
+
+    #[test]
+    fn a_full_buffer_is_enough_to_judge() {
+        let measured = |seconds, max_mb, held, rate| {
+            super::measured(&Buffer { seconds, max_mb, ..Buffer::default() }, held, rate)
+        };
+        // The limit never lets these reach a minute or their own length.
+        assert!(measured(60, 256, 56, 4.5) && measured(30, 128, 28, 4.3));
+        assert!(measured(1200, 6144, 60, 5.2) && !measured(1200, 6144, 59, 5.2));
+        assert!(measured(30, 256, 30, 1.0) && !measured(30, 256, 29, 1.0));
+        assert!(!measured(1200, 6144, 1200, 0.0));
     }
 
     #[test]
