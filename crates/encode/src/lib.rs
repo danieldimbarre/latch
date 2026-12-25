@@ -7,6 +7,8 @@
 //! Foundation is their fallback and serves all other GPUs. A new backend needs
 //! an [`Encoder`], a variant of [`Backend`] and a place in [`backends`].
 
+mod check;
+mod intel;
 mod mf;
 mod nvenc;
 mod nvenc_sys;
@@ -16,6 +18,7 @@ mod vpl_sys;
 
 use std::fmt;
 
+pub use check::check;
 use latch_core::media::{VideoCodec, VideoFormat};
 pub use packager::GOP_SECONDS;
 use windows::{
@@ -137,6 +140,23 @@ pub trait Encoder {
     /// come every two seconds.
     fn encode(&mut self, surface: usize, pts: i64, sink: Sink<'_>) -> Result<(), Error>;
 
+    /// Whether [`Encoder::encode_desktop`] works.
+    fn reads_desktop(&self) -> bool {
+        false
+    }
+
+    /// Encodes a BGRA picture of the right size that belongs to Windows, and
+    /// waits until the GPU has read it. It needs no surface and no copy, but it
+    /// cannot be repeated.
+    fn encode_desktop(
+        &mut self,
+        _picture: &ID3D11Texture2D,
+        _pts: i64,
+        _sink: Sink<'_>,
+    ) -> Result<(), Error> {
+        unreachable!("this encoder does not read the desktop")
+    }
+
     /// Finishes all pending frames.
     fn flush(&mut self, sink: Sink<'_>) -> Result<(), Error>;
 
@@ -150,6 +170,9 @@ pub trait Encoder {
 /// A way to reach the encoder of a GPU.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
+    /// The driver of Intel without its runtime. Only for HEVC, and only on GPUs
+    /// that it was tested on.
+    Intel,
     /// Intel VPL.
     Vpl,
     /// NVIDIA NVENC.
@@ -178,6 +201,7 @@ impl Backend {
                 return Err(Error::Rejected { call: "Backend::open", status: 0, detail });
             }
             Ok(match self {
+                Self::Intel => Box::new(intel::IntelEncoder::new(device, settings)?),
                 Self::Vpl => Box::new(vpl::VplEncoder::new(device, settings)?),
                 Self::Nvenc => Box::new(nvenc::NvencEncoder::new(device, settings)?),
                 Self::MediaFoundation => Box::new(mf::MfEncoder::new(device, settings)?),

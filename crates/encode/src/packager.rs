@@ -10,8 +10,8 @@ use crate::{Encoded, Settings, Sink};
 
 /// Time from one key frame to the next.
 pub const GOP_SECONDS: u32 = 2;
-/// A frame can be decoded up to this many places later than it is shown. The
-/// first of three B-frames needs the middle one, which needs the next P-frame.
+/// With B-frames, a frame can be decoded up to this many places later than it is
+/// shown. The first of three needs the middle one, which needs the next P-frame.
 const REORDER: i64 = 2;
 
 pub struct Packager {
@@ -21,6 +21,8 @@ pub struct Packager {
     size: (u32, u32),
     /// Nominal duration of a frame in session ticks.
     frame_ticks: i64,
+    /// Places that a frame can be late.
+    reorder: i64,
     /// Decode times of the packets to come, unused for AV1. Drivers derive them
     /// from the frame rate, which is wrong when frames are skipped.
     decode_times: VecDeque<i64>,
@@ -43,6 +45,7 @@ impl Packager {
             full_colour: settings.full_colour,
             size: (settings.width, settings.height),
             frame_ticks: TICKS_PER_SECOND / settings.fps as i64,
+            reorder: REORDER,
             decode_times: VecDeque::new(),
             held: Vec::new(),
             last_key: i64::MIN,
@@ -53,15 +56,21 @@ impl Packager {
         }
     }
 
+    /// For an encoder without B-frames: every frame is shown when it is decoded.
+    pub fn in_order(self) -> Self {
+        Self { reorder: 0, ..self }
+    }
+
     /// Notes a frame that goes to the driver. Returns whether it must become a
     /// key frame. Drivers count frames, but a still desktop has only a few per
     /// second. Clips can only start at a key frame, so time decides.
     pub fn submit(&mut self, pts: i64) -> bool {
         if self.codec != VideoCodec::Av1 {
-            // A packet is decoded when the frame `REORDER` places before it is
+            // A packet is decoded when the frame `reorder` places before it is
             // shown, so that every picture is ready in time.
             if !self.started {
-                self.decode_times.extend((1..=REORDER).rev().map(|n| pts - n * self.frame_ticks));
+                let before = (1..=self.reorder).rev();
+                self.decode_times.extend(before.map(|n| pts - n * self.frame_ticks));
             }
             self.decode_times.push_back(pts);
             self.held.push(pts);
@@ -126,19 +135,39 @@ impl Packager {
 mod tests {
     use super::*;
 
+    const SETTINGS: Settings = Settings {
+        codec: VideoCodec::Hevc,
+        width: 640,
+        height: 360,
+        fps: 60,
+        ten_bit: false,
+        full_colour: false,
+        quantiser: 30,
+    };
+
+    #[test]
+    fn without_b_frames_a_frame_is_shown_at_once() {
+        let mut packager = Packager::new(&SETTINGS).in_order();
+        // Two frames are on their way at once, and some are missing.
+        let times = [0, 1, 2, 5, 6, 36, 66, 67].map(|n| n * TICKS_PER_SECOND / 60);
+        let mut seen = Vec::new();
+        let mut deliver = |packager: &mut Packager, pts| {
+            packager.deliver(&[], pts == 0, pts, &mut |e| seen.push((e.dts, e.composition_offset)));
+        };
+        for (i, pts) in times.into_iter().enumerate() {
+            packager.submit(pts);
+            if i > 0 {
+                deliver(&mut packager, times[i - 1]);
+            }
+        }
+        deliver(&mut packager, times[7]);
+        assert_eq!(seen, times.map(|pts| (pts, 0)));
+    }
+
     /// A driver without B-frames that drops one frame.
     #[test]
     fn a_dropped_frame_does_not_delay_the_rest() {
-        let settings = Settings {
-            codec: VideoCodec::Hevc,
-            width: 640,
-            height: 360,
-            fps: 60,
-            ten_bit: false,
-            full_colour: false,
-            quantiser: 30,
-        };
-        let mut packager = Packager::new(&settings);
+        let mut packager = Packager::new(&SETTINGS);
         let frame = TICKS_PER_SECOND / 60;
         let mut delays = Vec::new();
         for n in 0..500 {

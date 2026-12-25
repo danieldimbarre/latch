@@ -1467,6 +1467,7 @@ name = "latch-encode"
 version = "0.1.6"
 dependencies = [
  "latch-core",
+ "latch-intel",
  "latch-mux",
  "windows 0.101.0",
 ]

@@ -90,7 +90,7 @@ unsafe extern "C" fn get_handle(this: *mut c_void, id: *mut c_void, out: *mut *m
 }
 
 /// The driver publishes the folder of its runtime under the display class key.
-fn runtime_path() -> Result<String, Error> {
+pub(crate) fn runtime_path() -> Result<String, Error> {
     const CLASS: &str =
         r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
     for index in 0..32 {
@@ -117,7 +117,7 @@ fn runtime_path() -> Result<String, Error> {
     Err(Error::RuntimeMissing("no display adapter registers DriverStorePathForVPL".into()))
 }
 
-fn check(call: &'static str, status: i32) -> Result<(), Error> {
+pub(crate) fn check(call: &'static str, status: i32) -> Result<(), Error> {
     match status {
         // Positive values are warnings, such as "parameters were adjusted".
         0.. => Ok(()),
@@ -453,7 +453,7 @@ impl VplEncoder {
 }
 
 /// The runtime changes this counter from its own threads.
-fn locked(frame: &FrameSurface1) -> bool {
+pub(crate) fn locked(frame: &FrameSurface1) -> bool {
     // SAFETY: a valid, aligned field that is only read as a whole.
     unsafe { ptr::read_volatile(&frame.Data.Locked) != 0 }
 }

@@ -327,6 +327,7 @@ pub const OFF: u16 = 0x20;
 pub const ACCEL_MODE_D3D11: u32 = 0x300;
 pub const HANDLE_D3D11_DEVICE: u32 = 3;
 pub const IOPATTERN_IN_VIDEO_MEMORY: u16 = 1;
+pub const IOPATTERN_OUT_SYSTEM_MEMORY: u16 = 0x20;
 pub const RATECONTROL_CQP: u16 = 3;
 pub const B_REF_PYRAMID: u16 = 2;
 pub const SCENARIO_GAME_STREAMING: u16 = 7;
@@ -336,6 +337,7 @@ pub const FRAMETYPE_KEY: u16 = FRAMETYPE_IDR | 0x40 | 0x01;
 
 pub const ERR_UNSUPPORTED: i32 = -3;
 pub const ERR_MORE_DATA: i32 = -10;
+pub const ERR_MORE_SURFACE: i32 = -11;
 pub const ERR_DEVICE_LOST: i32 = -13;
 pub const ERR_DEVICE_FAILED: i32 = -17;
 pub const ERR_GPU_HANG: i32 = -21;
@@ -391,5 +393,12 @@ runtime! {
     MFXVideoENCODE_Close: fn(Session),
     MFXVideoENCODE_EncodeFrameAsync: fn(
         Session, *mut c_void, *mut FrameSurface1, *mut Bitstream, *mut SyncPoint
+    ),
+    MFXVideoDECODE_DecodeHeader: fn(Session, *mut Bitstream, *mut VideoParam),
+    MFXVideoDECODE_QueryIOSurf: fn(Session, *mut VideoParam, *mut FrameAllocRequest),
+    MFXVideoDECODE_Init: fn(Session, *mut VideoParam),
+    MFXVideoDECODE_Close: fn(Session),
+    MFXVideoDECODE_DecodeFrameAsync: fn(
+        Session, *mut Bitstream, *mut FrameSurface1, *mut *mut FrameSurface1, *mut SyncPoint
     ),
 }

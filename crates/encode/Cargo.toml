@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 latch-core.workspace = true
+latch-intel.workspace = true
 latch-mux.workspace = true
 windows = { workspace = true, features = [
     "Win32_Graphics_Direct3D11",
