@@ -383,13 +383,21 @@ fn freeze(
     Ok((Span { request, start: snapshot.start, end }, header, snapshot))
 }
 
+/// Megabytes that have to be freed before `needed` bytes fit into `free` bytes
+/// and leave a little space.
+fn missing_mb(needed: u64, free: u64) -> Option<u64> {
+    let missing = (needed + 64 * MB).saturating_sub(free).div_ceil(MB);
+    (missing > 0).then_some(missing)
+}
+
 fn write_clip(shared: &Shared, clip: &Clip) -> Saved {
     let (waited, started) = (clip.pressed.elapsed(), Instant::now());
     let folder = &clip.span.request.folder;
     std::fs::create_dir_all(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
     let needed = clip.header.len() as u64 + clip.snapshot.len();
-    if crate::store::free_space(folder).is_some_and(|free| free < needed + 64 * MB) {
-        return Err(format!("faltam {} MB livres no disco dos clipes", needed / MB + 64));
+    let free = crate::store::free_space(folder);
+    if let Some(missing) = free.and_then(|free| missing_mb(needed, free)) {
+        return Err(format!("falta espaço no disco dos clipes, libere mais {missing} MB"));
     }
     let store = shared.store.as_deref().map(|s| s as &dyn BlockStore);
     let path = clip::write(folder, &clip.stem, &clip.header, &clip.snapshot, store)
@@ -825,6 +833,15 @@ impl<'a> VideoThread<'a> {
 mod tests {
     use super::*;
     use std::io;
+
+    #[test]
+    fn a_full_disk_says_how_much_is_missing() {
+        let needed = 900 * MB;
+        assert_eq!(missing_mb(needed, 964 * MB), None);
+        assert_eq!(missing_mb(needed, 964 * MB - 1), Some(1));
+        assert_eq!(missing_mb(needed, 700 * MB), Some(264));
+        assert_eq!(missing_mb(needed, 0), Some(964));
+    }
 
     /// A disk that can be unplugged.
     struct Disk(AtomicBool);
