@@ -9,7 +9,7 @@
 | Monitor | 2560×1440 at 60 Hz, 1920×1080 in the later tests |
 | Drive of the clips and the buffer | WD Green 240 GB, SATA SSD |
 | Second drive | Kingston NV3 1 TB, NVMe SSD |
-| Latch | 0.1.0 to 0.1.5, December 2026 |
+| Latch | 0.1.0 to 0.1.6 and the version after it, December 2026 |
 
 These numbers are true for this computer only. "Mc/s" means million processor cycles per second, for all threads of the program together. VMAF compares a clip with the original, 100 is the best. Speeds and cycles change from one run to the next, so compare only numbers of the same table.
 
@@ -220,6 +220,149 @@ It is the memory of the card that both share. The more a game waits for it, the 
 
 BGRA used fewer cycles in each of the seven pairs, 28.6 % on average. The files are 0.1 to 0.5 % smaller, but one of the two colour channels is about 0.7 dB worse, which VMAF does not see. The card alone takes 35.1 W without a recording.
 
+### HEVC without oneVPL
+
+All tests at 1920×1080 and 60 fps in full colour with 8 bits, unless a table says otherwise. "Mc" means million processor cycles per frame, for all threads of the program. The times are those that the engines of the card work for a frame. A game is an artificial one, drawn next to the recording and without it in turns. One kind waits for the memory of the card most of the time, the other calculates.
+
+**0.1.6 against the version after it.** "Converted" is the way for a picture that has to be scaled or shows the mouse cursor. "Direct" is the way of a game at the size of the screen. Power is what the whole card takes on top of its 40 W, or of the game.
+
+| 1920×1080 | 0.1.6 | Converted | Direct |
+|---|---|---|---|
+| Processor | 5.45 Mc | 4.04 Mc | 2.68 Mc |
+| Encoder and conversion | 6.12 + 2.53 ms | 6.26 + 2.59 ms | 6.32 + 0.09 ms |
+| Memory of the card, and shared | 103 + 39 MB | 82 + 39 MB | 82 + 32 MB |
+| Read and written per frame | 37.3 and 20.7 MB | 40.5 and 21.0 MB | 24.5 and 5.1 MB |
+| Power, nothing else runs | 14.7 W | 14.2 W | 13.3 W |
+| Frame handed over after | 0.8 ms | 1.1 ms | 7.5 ms |
+| Game that waits for memory loses | 1.87 % | 1.67 % | 0.93 % |
+| Its slowest 1 % | 2.02 % | 1.55 % | 1.01 % |
+| Power on top of it (122 W) | 0.1 W | 0.1 W | 0.4 W |
+| Game that calculates loses | 0.09 % | 0.08 % | 0.05 % |
+| Its slowest 1 % | −0.11 % | −0.15 % | −0.06 % |
+| Power on top of it (184 W) | 1.0 W | 0.9 W | 0.8 W |
+
+| 1100×1080 stretched to 1920×1080 | 0.1.6 | After it |
+|---|---|---|
+| Processor | 5.85 Mc | 4.18 Mc |
+| Encoder and conversion | 6.31 + 2.60 ms | 6.27 + 2.60 ms |
+| Memory of the card, and shared | 103 + 39 MB | 82 + 39 MB |
+| Read and written per frame | 29.5 and 20.5 MB | 32.9 and 20.7 MB |
+| Power, nothing else runs | 15.1 W | 13.0 W |
+| Game that waits for memory loses | 1.83 % | 1.65 % |
+| Its slowest 1 % | 2.98 % | 2.67 % |
+| Game that calculates loses | 0.00 % | −0.01 % |
+| Its slowest 1 % | −0.04 % | 0.02 % |
+
+| 1920×1080 | Economy, 0.1.6 | Converted | Direct | 4:2:0 at Maximum, 0.1.6 | After it |
+|---|---|---|---|---|---|
+| Processor | 6.22 Mc | 4.41 Mc | 2.87 Mc | 5.60 Mc | 3.99 Mc |
+| Encoder and conversion | 6.26 + 2.58 ms | 4.67 + 2.58 ms | 4.74 + 0.09 ms | 5.54 + 2.60 ms | 5.54 + 2.60 ms |
+| Memory of the card, and shared | 103 + 39 MB | 82 + 39 MB | 82 + 32 MB | 58 + 33 MB | 42 + 29 MB |
+| Power, nothing else runs | 15.1 W | 11.4 W | 11.2 W | 14.3 W | 13.3 W |
+| Game that waits for memory loses | 1.87 % | 1.60 % | 0.84 % | 1.05 % | 1.15 % |
+| Its slowest 1 % | 1.92 % | 1.72 % | 0.37 % | 0.79 % | 0.83 % |
+
+- Six to eight pairs of runs with a game and three or four without one. Less than 0.1 % is noise.
+- The bitrate of this drawn scene is low, 6.8 Mbps. With the grain of the PC test it is 18.1 Mbps in 0.1.6 and 19.8 after it. The three ways then take 6.42, 4.51 and 3.32 Mc and 16.2, 15.2 and 14.1 W.
+
+PC test at Maximum in full colour, HEVC with "Auto":
+
+| | 0.1.6 | After it |
+|---|---|---|
+| Highest speed | 588 fps | 587 fps |
+| Processor time per frame | 1.35 ms | 0.82 ms |
+| Bitrate | 18.9 Mbps | 19.7 Mbps |
+| Game loses | 1.8 % | 0.8 % |
+
+Mean of two runs each. The encoder needs up to a second to reach its full clock. Runs that ended before that showed about 200 fps for both.
+
+**What gives how much**, next to the game that waits for memory (1.82 ms per draw alone):
+
+| Way | Game loses | Its slowest 1 % | Written per frame |
+|---|---|---|---|
+| oneVPL, as in 0.1.6 | 2.02 % | 2.48 % | 25.1 MB |
+| Driver, picture copied once | 1.62 % | 2.56 % | 11.6 MB |
+| Driver, encoder reads the picture itself, three references | 1.04 % | 0.86 % | 6.8 MB |
+| The same with two references | 0.94 % | 0.48 % | 6.9 MB |
+| The same with one reference | 0.94 % | 0.36 % | 6.9 MB |
+| Three references, speed setting 4 instead of 6 | 0.96 % | 1.37 % | 6.9 MB |
+
+- Next to the game that calculates, a copy costs 0.67 %, oneVPL 0.07 % and reading the picture itself 0.02 %.
+- With the same conversion and the same order of frames the driver takes 5.76 instead of 6.96 Mc, and the game loses the same.
+- Finding the end of a frame by the zeros behind it, instead of asking the driver, saves 0.6 Mc.
+- Encoding a picture while the next one is converted takes 14.2 W when nothing else runs, one after the other 18.3 W, and oneVPL 15.5 W. A tick later the picture is not in the cache of the card any more, so 9 MB more are read per frame. A game does not notice that: 1.69 instead of 1.75 % next to the first kind, and nothing next to the second.
+- Looking for start codes at 32 places together takes 0.35 cycles per byte, one place after the other 2.0. That is 0.07 Mc per frame at 20 Mbps and 0.15 Mc at 45 Mbps.
+- The faster speed setting (6) saves 0.7 Mc, 1.3 ms of the encoder and about 2 W when the card has nothing else to do.
+
+**Size at the same quality**, against oneVPL with three B-frames. Four drawn scenes of a game, difference in size at the same PSNR and SSIM:
+
+| | PSNR | SSIM |
+|---|---|---|
+| Quantisers 5, 4, 5, 4, 5, 4, 5, 1 above that of the key frame, three references | −5.3 % | −6.6 % |
+| 7, 6, 7, 6, 7, 6, 7, 1 | −6.8 % | −10.2 % |
+| The first pattern with two references | −2.6 % | −3.6 % |
+| The first pattern, speed setting 6 | +6.1 % | +1.8 % |
+| The first pattern, speed setting 7 | +23.5 % | +14.3 % |
+
+Latch uses the first pattern and starts it 3 below the quantiser of oneVPL. Against 0.1.6 at Maximum the files of the four scenes are 6, 7, 21 and 12 % larger, with a mean PSNR that is 0.05, 0.22, 0.61 and 0.75 dB higher. The worst 5 % of the frames are 0.27 dB worse in the first scene, which runs fast, and 0.15 to 0.51 dB better in the others. The second pattern saves more on average, but single frames get visibly worse than their neighbours.
+
+**Formats.** Mean squared error of the worst block of 64×64 pixels in 24 frames, 1920×1080, quantiser 21:
+
+| | Full colour, 8 bits | Full colour, 10 bits | 8 bits | 10 bits |
+|---|---|---|---|---|
+| oneVPL | 0.7 | 1.0 | 1.2 | 1.6 |
+| Driver | 0.8 | 0.9 | 1.2 | 1.4 |
+
+**Highest speed**, small pictures from a loop, frames per second with oneVPL and with the driver:
+
+| | Full colour, quantiser 21 | Full colour, 32 | 4:2:0, 21 | 4:2:0, 32 |
+|---|---|---|---|---|
+| 1920×1080 | 588 and 589 | 588 and 591 | 672 and 671 | 668 and 890 |
+| 2560×1440 | 329 and 329 | 329 and 336 | 375 and 374 | 371 and 500 |
+| 3440×1440 | 244 and 244 | 244 and 251 | 279 and 277 | 274 and 374 |
+| 3840×2160 | 149 and 149 | 148 and 151 | 170 and 169 | 167 and 226 |
+
+**Heights that are not a multiple of 8.** In full colour the driver spoils the upper rows, through oneVPL as well as without it. Versions up to 0.1.6 had this flaw. Mean squared error of the worst block with oneVPL, 8 and 10 bits:
+
+| | 1680×1050 | 1600×900 | 1440×900 | 1280×722 |
+|---|---|---|---|---|
+| Surface as high as the picture | 1161, 1106 | 413, 343 | 747, 744 | 666, 652 |
+| Surface rounded up to a multiple of 8 | 0.8 to 1.8 | 0.8 to 1.8 | 0.8 to 1.8 | 0.8 to 1.8 |
+
+**A narrow game, 1100×1080 stretched to 1920×1080**, next to the game that waits for memory:
+
+| Way | Processor | Written per frame | Game loses | Its slowest 1 % |
+|---|---|---|---|---|
+| oneVPL, as in 0.1.6 | 6.86 Mc | 27.8 MB | 1.64 % | 2.00 % |
+| Driver, conversion as today | 4.89 Mc | 27.7 MB | 1.64 % | 1.95 % |
+| Driver, video engine to BGRA | 4.80 Mc | 26.7 MB | 1.61 % | 1.68 % |
+| Driver, scaled by a shader | 4.38 Mc | 10.7 MB | 1.38 % | 2.54 % |
+| Driver, recorded at 1100×1080 | 3.29 Mc | 4.4 MB | 0.34 % | 0.05 % |
+
+**The conversion through Direct3D 12**, 1100×1080 to 1920×1080. The same pixels, with a list of commands that is recorded once:
+
+| | Direct3D 11 | Direct3D 12 |
+|---|---|---|
+| Recording, processor | 4.94 Mc | 3.69 Mc |
+| Memory of the card | 127 MB | 239 MB |
+| Power of the card | 16.3 W | 17.3 W |
+| Read and written per frame | 24.3 and 20.1 MB | 25.4 and 20.7 MB |
+
+The time to synchronise both is not part of this.
+
+### The mouse cursor
+
+oneVPL, full colour, four pairs of runs. Until 0.1.6 the video engine added the cursor as a second picture. For that the driver does the whole step with the shader cores.
+
+| Game | Cursor | Game loses | Its slowest 1 % | Slowest 1 % of the frames handed over |
+|---|---|---|---|---|
+| Calculates | Second picture | 0.75 % | 11.99 % | 22.5 ms |
+| | Drawing | 0.25 % | 0.79 % | 1.0 ms |
+| Waits for memory | Second picture | 1.42 % | 11.29 % | 20.8 ms |
+| | Drawing | 1.96 % | 3.37 % | 1.1 ms |
+
+Next to the second kind the mean loss gets a little higher, because the video engine writes more bytes than the shader cores did.
+
 ### Quality
 
 One-off test against the raw picture of the screen: pages of the UFO Test in a browser, and one in the size of a narrow game. 60 fps, 8 bits. Every cell has the size in Mbps, the mean colour error and that of the worst 1 % of the pixels (dE2000).
@@ -271,6 +414,21 @@ Desktop Duplication delivers colours exactly. Two things change what the eye see
 | Reading when Windows says so | 32 to 38 Mc/s, 301 wake-ups per second |
 | Reading every 25 ms | The longest pause that never lost sound |
 | Reading every 100 ms | A quarter to a half of the sound is lost: Windows keeps about 30 ms of the sound of a program |
+
+**Effects of Windows for microphones.** Work of `audiodg.exe` while a microphone is recorded, without anything else that plays or records:
+
+| | |
+|---|---|
+| Nothing is recorded | 0.7 Mc/s |
+| Headset that is off, normal mode | 284 to 324 Mc/s |
+| The same in raw mode | 86 to 88 Mc/s |
+| The same while another program records it in normal mode | 306 to 324 Mc/s in raw mode, 292 Mc/s in normal mode: nothing to gain |
+| Changing the mode once | 70 to 139 Mc, and 15 to 65 Mc in the program |
+
+- A recording of picture and sound took about 400 Mc/s in `latch.exe` in 0.1.6.
+- The headset delivers exact zeros while it is off, in both modes. The webcam never does.
+- A microphone takes 23 to 47 ms to open. Both modes give the same time to the same sound within 0.1 ms, so a change leaves no gap.
+- An open microphone does not lower other sounds. A stream for calls lowers them to an eighth.
 
 ### Buffer
 
