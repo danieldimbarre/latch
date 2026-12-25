@@ -90,22 +90,22 @@ impl Processor {
         surfaces: &[ID3D11Texture2D],
     ) -> Result<Self> {
         let raw = if turns % 2 == 1 { (from.1, from.0) } else { from };
+        let rate = DXGI_RATIONAL { Numerator: 60, Denominator: 1 };
+        let desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+            InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            InputFrameRate: rate,
+            InputWidth: raw.0,
+            InputHeight: raw.1,
+            OutputFrameRate: rate,
+            OutputWidth: to.0,
+            OutputHeight: to.1,
+            Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
+        };
         // SAFETY: all structures are fully initialised and outlive the calls.
         unsafe {
             let device: ID3D11VideoDevice = device.cast()?;
             let context: ID3D11VideoContext1 = context.cast()?;
-            let rate = DXGI_RATIONAL { Numerator: 60, Denominator: 1 };
-            let enumerator =
-                device.CreateVideoProcessorEnumerator(&D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
-                    InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
-                    InputFrameRate: rate,
-                    InputWidth: raw.0,
-                    InputHeight: raw.1,
-                    OutputFrameRate: rate,
-                    OutputWidth: to.0,
-                    OutputHeight: to.1,
-                    Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
-                })?;
+            let enumerator = device.CreateVideoProcessorEnumerator(&desc)?;
             let mut caps = D3D11_VIDEO_PROCESSOR_CAPS::default();
             enumerator.GetVideoProcessorCaps(&mut caps)?;
             let processor = device.CreateVideoProcessor(&enumerator, 0)?;
