@@ -57,8 +57,9 @@
               Condition="WIX_UPGRADE_DETECTED OR (Installed AND NOT REMOVE)" />
       <Custom Action="Leave" Before="InstallValidate"
               Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
-      <!-- Not when installed by a script without a window. -->
-      <Custom Action="Launch" After="InstallFinalize" Condition="NOT Installed AND UILevel &gt; 2" />
+      <!-- Also after a repair, which closes Latch too. Not when installed by a
+           script without a window. -->
+      <Custom Action="Launch" After="InstallFinalize" Condition="NOT REMOVE AND UILevel &gt; 2" />
     </InstallExecuteSequence>
   </Package>
 </Wix>
