@@ -1,6 +1,7 @@
 //! The audio thread.
 
 use std::{
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
@@ -28,6 +29,7 @@ use crate::{
     BLOCK, Error, SAMPLE_RATE, aac,
     apps::{Process, Watch},
     counter,
+    microphone::Microphone,
     timeline::{Frame, Timeline},
     wasapi::{self, Stream},
 };
@@ -63,11 +65,13 @@ struct Live {
 }
 
 impl Engine {
-    /// Starts recording the enabled tracks of `tracks`.
+    /// Starts recording the enabled tracks of `tracks`. What has to be known
+    /// about the microphones the next time is kept in `folder`.
     pub fn start(
         tracks: &[config::Track],
         bitrate_kbps: u32,
         epoch: Epoch,
+        folder: &Path,
         sink: Sink,
     ) -> Result<Self, Error> {
         let enabled = tracks.iter().map(|t| t.enabled).collect();
@@ -78,7 +82,7 @@ impl Engine {
             .collect();
         let stop = Arc::new(AtomicBool::new(false));
         let (ready, started) = std::sync::mpsc::channel();
-        let (flag, shared) = (stop.clone(), live.clone());
+        let (flag, shared, folder) = (stop.clone(), live.clone(), folder.to_owned());
         let thread = std::thread::Builder::new()
             .name("audio".into())
             .stack_size(256 << 10)
@@ -87,7 +91,7 @@ impl Engine {
                 // every COM object of the worker is gone.
                 unsafe {
                     let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-                    match Worker::new(&tracks, bitrate_kbps, epoch, sink) {
+                    match Worker::new(&tracks, bitrate_kbps, epoch, folder, sink) {
                         Ok(mut worker) => {
                             let formats = worker.formats();
                             let _ = ready.send(Ok(formats));
@@ -144,8 +148,8 @@ struct Track {
     stream: Option<Stream>,
     /// Process that the open stream includes or excludes.
     process: Option<Process>,
-    /// Microphone behind the open stream.
-    device: String,
+    /// Used instead of the stream.
+    microphone: Option<Microphone>,
     timeline: Timeline,
     block: Vec<Frame>,
     encoder: aac::Encoder,
@@ -160,13 +164,20 @@ struct Worker {
     /// Number of the next block since the epoch.
     next: i64,
     watch: Watch,
+    folder: PathBuf,
     sink: Sink,
     mix: Vec<Frame>,
     packet: Vec<u8>,
 }
 
 impl Worker {
-    fn new(tracks: &[config::Track], kbps: u32, epoch: Epoch, sink: Sink) -> Result<Self, Error> {
+    fn new(
+        tracks: &[config::Track],
+        kbps: u32,
+        epoch: Epoch,
+        folder: PathBuf,
+        sink: Sink,
+    ) -> Result<Self, Error> {
         let next = epoch.sample(counter()).div_euclid(BLOCK as i64);
         let tracks = tracks
             .iter()
@@ -175,7 +186,7 @@ impl Worker {
                     config: config.clone(),
                     stream: None,
                     process: None,
-                    device: String::new(),
+                    microphone: None,
                     timeline: Timeline::new(next * BLOCK as i64),
                     block: vec![[0.0; 2]; BLOCK],
                     encoder: aac::Encoder::new(kbps)?,
@@ -189,6 +200,7 @@ impl Worker {
             delay: aac::delay(kbps)?,
             next,
             watch: Watch::default(),
+            folder,
             sink,
             mix: vec![[0.0; 2]; BLOCK],
             packet: Vec::new(),
@@ -256,10 +268,11 @@ impl Worker {
             match &track.config.source {
                 Source::Mix => {}
                 Source::Microphone { device } => {
-                    let current = wasapi::microphone_id(device).unwrap_or_default();
-                    if missing || current != track.device {
-                        track.stream = Stream::microphone(device).ok();
-                        track.device = current;
+                    // Another one may be the default one now, or none.
+                    let id = wasapi::microphone_id(device).ok();
+                    if track.microphone.as_ref().map(Microphone::id) != id.as_deref() {
+                        let open = |id| Microphone::new(id, &self.folder).ok();
+                        track.microphone = id.and_then(open);
                     }
                 }
                 Source::App { app } => {
@@ -291,11 +304,13 @@ impl Worker {
 
     fn read(&mut self) {
         for track in &mut self.tracks {
-            let Some(stream) = &mut track.stream else { continue };
             let timeline = &mut track.timeline;
-            let result = stream.read(|at, frames| timeline.write(self.epoch.sample(at), frames));
-            if result.is_err() {
+            let mut write = |at, frames: &[Frame]| timeline.write(self.epoch.sample(at), frames);
+            if track.stream.as_mut().is_some_and(|s| s.read(&mut write).is_err()) {
                 track.stream = None;
+            }
+            if track.microphone.as_mut().is_some_and(|m| m.read(&mut write).is_err()) {
+                track.microphone = None;
             }
         }
     }
@@ -449,7 +464,8 @@ mod tests {
             store.lock().unwrap()[track].push((at, packet.to_vec()));
         });
         // The application starts after the recording, like a user would do it.
-        let engine = Engine::start(&tracks, 160, Epoch(counter()), sink).unwrap();
+        let folder = std::env::temp_dir();
+        let engine = Engine::start(&tracks, 160, Epoch(counter()), &folder, sink).unwrap();
         let mut rest = play("latch-tone-b.exe", 2500);
         std::thread::sleep(Duration::from_millis(500));
         let mut target = play(&app, 1000);

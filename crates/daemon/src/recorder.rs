@@ -245,7 +245,8 @@ impl Recorder {
                 shared.hear(track, tracks, dts, data);
             })
         };
-        match Engine::start(&audio.tracks, audio.bitrate_kbps, self.shared.epoch, sink) {
+        let (kbps, epoch) = (audio.bitrate_kbps, self.shared.epoch);
+        match Engine::start(&audio.tracks, kbps, epoch, &self.folder, sink) {
             Ok(engine) => {
                 *self.shared.audio.lock().unwrap() = engine.formats().to_vec();
                 self.audio = Some(engine);

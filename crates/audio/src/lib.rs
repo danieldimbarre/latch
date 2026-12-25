@@ -7,6 +7,7 @@
 mod aac;
 mod apps;
 mod engine;
+mod microphone;
 mod output;
 mod timeline;
 mod wasapi;

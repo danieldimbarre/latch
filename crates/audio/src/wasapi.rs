@@ -100,11 +100,19 @@ impl Stream {
     }
 
     /// Records a microphone. An empty or unknown id means the default one for
-    /// calls.
-    pub fn microphone(id: &str) -> Result<Self> {
+    /// calls. In raw mode the sound comes without the effects of Windows.
+    pub fn microphone(id: &str, raw: bool) -> Result<Self> {
         // SAFETY: `mix` is freed after its last use.
         unsafe {
-            let client: IAudioClient = endpoint(id)?.Activate(CLSCTX_ALL, None)?;
+            let client: IAudioClient2 = endpoint(id)?.Activate(CLSCTX_ALL, None)?;
+            if raw {
+                client.SetClientProperties(&AudioClientProperties {
+                    cbSize: size_of::<AudioClientProperties>() as u32,
+                    Options: AUDCLNT_STREAMOPTIONS_RAW,
+                    ..Default::default()
+                })?;
+            }
+            let client: IAudioClient = client.into();
             let mix = client.GetMixFormat()?;
             let (rate, channels) = ((*mix).nSamplesPerSec, (*mix).nChannels as usize);
             // The native format keeps Windows from inserting a resampler. A mix
