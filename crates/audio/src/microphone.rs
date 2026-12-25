@@ -14,7 +14,7 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
-    thread::JoinHandle,
+    sync::mpsc::{Receiver, TryRecvError, sync_channel},
     time::Duration,
 };
 
@@ -52,7 +52,7 @@ pub struct Microphone {
     list: PathBuf,
     /// `None` until it is open.
     stream: Option<Stream>,
-    work: Option<(Task, JoinHandle<Done>)>,
+    work: Option<(Task, Receiver<Done>)>,
     plan: Plan,
     seam: Seam,
 }
@@ -75,23 +75,39 @@ impl Microphone {
 
     fn start(&mut self, task: Task) -> Result<()> {
         let id = self.id.clone();
+        let (give, take) = sync_channel(1);
         let work = move || {
-            // SAFETY: released on the same thread. The apartment goes on as long
-            // as the audio thread belongs to it.
+            // SAFETY: released on the same thread. By then the stream belongs to
+            // the audio thread, or it is gone if that one has ended.
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-                let done = Done(work(task, &id));
+                let _ = give.send(Done(work(task, &id)));
                 CoUninitialize();
-                done
             }
         };
         let thread = std::thread::Builder::new().name("microphone".into()).stack_size(256 << 10);
-        self.work = Some((task, thread.spawn(work)?));
+        thread.spawn(work)?;
+        self.work = Some((task, take));
         Ok(())
+    }
+
+    /// What the other thread has done, if it is ready.
+    fn done(&mut self) -> Option<(Task, Result<Option<Stream>>)> {
+        let (task, result) = self.work.as_ref()?;
+        let done = match result.try_recv() {
+            Ok(done) => (*task, done.0),
+            Err(TryRecvError::Disconnected) => (*task, Err(Error::empty())),
+            Err(TryRecvError::Empty) => return None,
+        };
+        self.work = None;
+        Some(done)
     }
 
     /// Like [`Stream::read`]. An error means that the device is gone.
     pub fn read(&mut self, mut sink: impl FnMut(i64, &[Frame])) -> Result<()> {
+        // Asked before the old stream is read. So that one reaches at least as
+        // far as the start of the new one.
+        let done = self.done();
         if let Some(stream) = &mut self.stream {
             stream.read(|at, frames| {
                 self.plan.hear(frames);
@@ -101,8 +117,8 @@ impl Microphone {
                 }
             })?;
         }
-        if let Some((task, thread)) = self.work.take_if(|w| w.1.is_finished()) {
-            match thread.join().map_or_else(|_| Err(Error::empty()), |done| done.0) {
+        if let Some((task, result)) = done {
+            match result {
                 Err(e) if task == Task::Normal => return Err(e),
                 Err(_) => self.plan.fail(),
                 Ok(Some(stream)) => {
@@ -134,6 +150,13 @@ impl Microphone {
 fn work(task: Task, id: &str) -> Result<Option<Stream>> {
     let mut stream = Stream::microphone(id, task != Task::Normal)?;
     if task == Task::Normal {
+        // The old stream goes on until this one has its first packet.
+        for _ in 0..20 {
+            if stream.ready()? {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
         return Ok(Some(stream));
     }
     // Silence takes 0.2 seconds to believe. Sound may take a second to come.

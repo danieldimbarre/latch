@@ -141,6 +141,12 @@ impl Stream {
         Ok(Self { client, capture, channels, frames: Vec::new() })
     }
 
+    /// Whether there is something to read.
+    pub fn ready(&self) -> Result<bool> {
+        // SAFETY: a plain query.
+        Ok(unsafe { self.capture.GetNextPacketSize()? } > 0)
+    }
+
     /// Passes on everything Windows has buffered: the counter value of the
     /// first frame and the frames. An error means that the device is gone.
     pub fn read(&mut self, mut sink: impl FnMut(i64, &[Frame])) -> Result<()> {
