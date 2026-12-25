@@ -277,6 +277,15 @@ impl App {
         app
     }
 
+    /// Makes Latch start with Windows again if the configuration says so.
+    pub fn restore_autostart(&self) {
+        if self.config.behaviour.autostart
+            && let Err(e) = autostart::restore()
+        {
+            log!("autostart: {e}");
+        }
+    }
+
     /// Handles events until the user quits.
     pub fn run(&mut self) {
         let mut message = MSG::default();

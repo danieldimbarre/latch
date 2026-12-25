@@ -102,6 +102,7 @@ fn main() -> ExitCode {
             Err(_) => return ExitCode::FAILURE,
         }
     };
+    let own = options.config.is_none();
     let config = options.config.unwrap_or_else(|| {
         let folder = std::env::var_os("APPDATA").map_or_else(std::env::temp_dir, PathBuf::from);
         folder.join("Latch").join("config.toml")
@@ -130,7 +131,12 @@ fn main() -> ExitCode {
                 waker.wake();
             });
         });
-    app::App::new(window, config, calls).run();
+    let mut app = app::App::new(window, config, calls);
+    // A start with another configuration must not change the PC.
+    if own {
+        app.restore_autostart();
+    }
+    app.run();
     log!("Latch stopped");
     ExitCode::SUCCESS
 }
