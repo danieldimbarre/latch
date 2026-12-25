@@ -7,7 +7,7 @@ use windows::{
         Direct3D11::{D3D11_TEXTURE2D_DESC, ID3D11Device, ID3D11Texture2D},
         Dxgi::{
             Common::{
-                DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_MODE_ROTATION_ROTATE90,
+                DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_MODE_ROTATION_ROTATE90,
                 DXGI_MODE_ROTATION_ROTATE180, DXGI_MODE_ROTATION_ROTATE270,
             },
             DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIOutput5, IDXGIOutputDuplication,
@@ -17,17 +17,22 @@ use windows::{
     core::Interface,
 };
 
-use crate::{Error, Target, cursor::Cursor, overlay::Overlay, processor::Processor};
+use crate::{
+    Error, Target,
+    cursor::Cursor,
+    overlay::Overlay,
+    processor::{Processor, turned},
+};
 
 pub struct Duplication {
     device: ID3D11Device,
     duplication: IDXGIOutputDuplication,
     processor: Processor,
+    /// Makes a processor for pictures of another size.
+    adapt: Box<dyn Fn((u32, u32)) -> windows::core::Result<Processor>>,
     cursor: Option<Cursor>,
     /// Draws the cursor. Without it the video processor has to.
     overlay: Option<Overlay>,
-    /// Whether the desktop has the size of the recording and stands upright.
-    same: bool,
     /// Set until the first picture arrives.
     fresh: bool,
 }
@@ -76,17 +81,19 @@ impl Duplication {
             DXGI_MODE_ROTATION_ROTATE270 => 3,
             _ => 0,
         };
-        let from = (target.monitor.width, target.monitor.height);
-        let (device, context) = (&target.device, &target.context);
-        let processor = Processor::new(device, context, from, turns, to, stretch, surfaces)?;
-        let overlay = if cursor { Overlay::new(device, context, surfaces).ok() } else { None };
+        let (device, context) = (target.device.clone(), target.context.clone());
+        let overlay = if cursor { Overlay::new(&device, &context, surfaces).ok() } else { None };
+        let surfaces = surfaces.to_vec();
+        let adapt = Box::new(move |raw| {
+            Processor::new(&device, &context, raw, turns, to, stretch, &surfaces)
+        });
         Ok(Self {
             device: target.device.clone(),
             duplication,
-            processor,
+            processor: adapt(turned((target.monitor.width, target.monitor.height), turns))?,
+            adapt,
             cursor: cursor.then(|| Cursor::new(overlay.is_some())),
             overlay,
-            same: turns == 0 && from == to,
             fresh: true,
         })
     }
@@ -127,7 +134,13 @@ impl Duplication {
         }
         let Some(resource) = resource.filter(|_| changed) else { return Ok(None) };
         let desktop: ID3D11Texture2D = resource.cast()?;
-        if info.LastPresentTime == 0 && !self.fresh && !self.usual(&desktop) {
+        if info.LastPresentTime != 0 || self.fresh {
+            let (size, _) = kind(&desktop);
+            if size != self.processor.raw {
+                // The mode has changed after the size of the monitor was read.
+                self.processor = (self.adapt)(size)?;
+            }
+        } else if !self.usual(&desktop) {
             // The cursor shows up in its new place with the next picture.
             return Ok(None);
         }
@@ -138,11 +151,16 @@ impl Duplication {
     /// Whether this is the kind of texture that was asked for. Some drivers
     /// hand over something else when only the cursor moved.
     fn usual(&self, desktop: &ID3D11Texture2D) -> bool {
-        let mut desc = D3D11_TEXTURE2D_DESC::default();
-        // SAFETY: the out pointer is valid.
-        unsafe { desktop.GetDesc(&mut desc) };
-        desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM && (desc.Width, desc.Height) == self.processor.raw
+        kind(desktop) == (self.processor.raw, DXGI_FORMAT_B8G8R8A8_UNORM)
     }
+}
+
+/// Size and format of a texture.
+fn kind(texture: &ID3D11Texture2D) -> ((u32, u32), DXGI_FORMAT) {
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    // SAFETY: the out pointer is valid.
+    unsafe { texture.GetDesc(&mut desc) };
+    ((desc.Width, desc.Height), desc.Format)
 }
 
 impl Picture<'_> {
@@ -150,8 +168,8 @@ impl Picture<'_> {
     /// in the format of the screen.
     pub fn plain(&self) -> Option<&ID3D11Texture2D> {
         let cursor = self.source.cursor.as_ref().and_then(Cursor::visible);
-        let plain = self.source.same && cursor.is_none() && self.source.usual(&self.desktop);
-        plain.then_some(&self.desktop)
+        let same = self.source.processor.same && self.source.usual(&self.desktop);
+        (same && cursor.is_none()).then_some(&self.desktop)
     }
 
     /// Fills surface `index`.

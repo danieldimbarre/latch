@@ -29,6 +29,8 @@ pub struct Processor {
     scale: (f64, f64),
     /// Size of the desktop as the panel scans it.
     pub raw: (u32, u32),
+    /// Whether the desktop has the size of the output and stands upright.
+    pub same: bool,
     /// Whether a second stream can carry the cursor.
     pub blends: bool,
     /// Whether the picture stands upright.
@@ -43,6 +45,11 @@ fn fit(from: (u32, u32), to: (u32, u32)) -> RECT {
     let (w, h) = (size(from.0, to.0), size(from.1, to.1));
     let (x, y) = ((to.0 - w) / 4 * 2, (to.1 - h) / 4 * 2);
     RECT { left: x as i32, top: y as i32, right: (x + w) as i32, bottom: (y + h) as i32 }
+}
+
+/// A size after `turns` quarter turns.
+pub fn turned((w, h): (u32, u32), turns: i32) -> (u32, u32) {
+    if turns % 2 == 1 { (h, w) } else { (w, h) }
 }
 
 /// The part of a picture of size `size` that stays visible when it is drawn
@@ -79,19 +86,19 @@ fn clip(size: (i32, i32), to: RECT, bounds: RECT) -> Option<(RECT, RECT)> {
 }
 
 impl Processor {
-    /// Prepares conversion from a desktop of size `from` into `surfaces`. Its
-    /// picture needs `turns` quarter turns clockwise to stand upright. With
-    /// `stretch` it fills them whatever its shape.
+    /// Prepares conversion of pictures of size `raw` into `surfaces`. They need
+    /// `turns` quarter turns clockwise to stand upright. With `stretch` they fill
+    /// the surfaces whatever their shape.
     pub fn new(
         device: &ID3D11Device,
         context: &ID3D11DeviceContext,
-        from: (u32, u32),
+        raw: (u32, u32),
         turns: i32,
         to: (u32, u32),
         stretch: bool,
         surfaces: &[ID3D11Texture2D],
     ) -> Result<Self> {
-        let raw = if turns % 2 == 1 { (from.1, from.0) } else { from };
+        let from = turned(raw, turns);
         let rate = DXGI_RATIONAL { Numerator: 60, Denominator: 1 };
         let desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
             InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
@@ -167,6 +174,7 @@ impl Processor {
                 ),
                 area,
                 raw,
+                same: turns == 0 && raw == to,
                 blends: caps.MaxInputStreams >= 2,
                 rotates,
             })
@@ -483,15 +491,15 @@ pub(crate) mod tests {
         let picture: Vec<u32> = (0..640 * 360)
             .map(|i| if i % 640 < 320 && i / 640 < 180 { 0xffff_ffff } else { 0xff00_0000 })
             .collect();
-        let picture = texture(&target.device, (640, 360), BGRA, TARGET, Some(&picture)).unwrap();
+        let (device, context) = (&target.device, &target.context);
+        let picture = texture(device, (640, 360), BGRA, TARGET, Some(&picture)).unwrap();
         // Quarter turns clockwise and the corner where the white ends up.
         for (turns, corner) in [(0, (0, 0)), (1, (1, 0)), (2, (1, 1)), (3, (0, 1))] {
-            let size = if turns % 2 == 1 { (360, 640) } else { (640, 360) };
-            let output = texture(&target.device, size, DXGI_FORMAT_NV12, ENCODER, None).unwrap();
+            let size = turned((640, 360), turns);
+            let output = texture(device, size, DXGI_FORMAT_NV12, ENCODER, None).unwrap();
             let surfaces = std::slice::from_ref(&output);
             let processor =
-                Processor::new(&target.device, &target.context, size, turns, size, false, surfaces)
-                    .unwrap();
+                Processor::new(device, context, (640, 360), turns, size, false, surfaces).unwrap();
             processor.convert(processor.input(&picture).unwrap(), None, 0).unwrap();
             for at in [(0, 0), (1, 0), (0, 1), (1, 1)] {
                 let point = |i: usize, size: u32| size as usize / 4 + i * size as usize / 2;
