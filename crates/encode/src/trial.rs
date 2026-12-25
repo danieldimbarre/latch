@@ -9,7 +9,10 @@ use std::{
 };
 
 use latch_core::media::VideoCodec;
-use windows::Win32::{Graphics::Direct3D11::ID3D11Device, System::Threading::CREATE_NO_WINDOW};
+use windows::Win32::{
+    Graphics::Direct3D11::ID3D11Device,
+    System::Threading::{CREATE_NO_WINDOW, GetCurrentProcess, TerminateProcess},
+};
 
 use crate::{Backend, Settings, check};
 
@@ -64,6 +67,13 @@ pub fn answer_check<E: std::error::Error>(
     if args.next()? != OPTION {
         return None;
     }
+    // If the driver hangs, the process that waits may be gone when it should end
+    // this one.
+    std::thread::spawn(|| {
+        std::thread::sleep(2 * PATIENCE);
+        // SAFETY: the driver cannot delay this like a normal end.
+        let _ = unsafe { TerminateProcess(GetCurrentProcess(), 1) };
+    });
     let result = args.next().ok_or("no monitor".into()).and_then(|monitor| {
         let numbers: Vec<u32> = args.map_while(|n| n.parse().ok()).collect();
         let [width, height, fps, ten_bit, full_colour, quantiser] = numbers[..] else {
