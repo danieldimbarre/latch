@@ -319,7 +319,8 @@ fn cost(app: &mut App, ui: &mut Ui, state: &State) {
     let total = per_second * (buffer.seconds as f64 + 8.0);
     if known && let Some(seconds) = shortened(buffer, per_second) {
         let fits = length::name(seconds);
-        let words = format!("No limite de {} cabem cerca de {fits}.", size(limit));
+        let verb = if fits.starts_with("1 ") { "cabe" } else { "cabem" };
+        let words = format!("No limite de {} {verb} cerca de {fits}.", size(limit));
         let rect = note(ui, WARN, &words);
         // With some room, because a game takes more space than a desktop.
         let enough = AMOUNTS.into_iter().find(|a| *a as f64 >= total * 1.2);
