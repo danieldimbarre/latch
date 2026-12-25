@@ -47,6 +47,7 @@
 
     <!-- Files that are in use would need a restart of Windows. An older version
          is closed before the new one looks at them. -->
+    <?define Replaces="WIX_UPGRADE_DETECTED OR (Installed AND NOT REMOVE)"?>
     <CustomAction Id="Close" Directory="INSTALLFOLDER" Return="ignore"
                   ExeCommand="&quot;[INSTALLFOLDER]latch.exe&quot; --close" />
     <!-- Also stops starting with Windows. The configuration and the clips stay. -->
@@ -54,14 +55,23 @@
                   ExeCommand="&quot;[INSTALLFOLDER]latch.exe&quot; --uninstall" />
     <CustomAction Id="Launch" Directory="INSTALLFOLDER" Return="asyncNoWait"
                   ExeCommand="&quot;[INSTALLFOLDER]latch.exe&quot;" />
+    <!-- The same, because a sequence can hold an action only once. -->
+    <CustomAction Id="LaunchAfterError" Directory="INSTALLFOLDER" Return="asyncNoWait"
+                  ExeCommand="&quot;[INSTALLFOLDER]latch.exe&quot;" />
+    <CustomAction Id="LaunchAfterCancel" Directory="INSTALLFOLDER" Return="asyncNoWait"
+                  ExeCommand="&quot;[INSTALLFOLDER]latch.exe&quot;" />
     <InstallExecuteSequence>
-      <Custom Action="Close" Before="InstallValidate"
-              Condition="WIX_UPGRADE_DETECTED OR (Installed AND NOT REMOVE)" />
+      <Custom Action="Close" Before="InstallValidate" Condition="$(Replaces)" />
       <Custom Action="Leave" Before="InstallValidate"
               Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
       <!-- Also after a repair, which closes Latch too. Not when installed by a
            script without a window. -->
       <Custom Action="Launch" After="InstallFinalize" Condition="NOT REMOVE AND UILevel &gt; 2" />
+      <!-- These run when the old files are back. -->
+      <Custom Action="LaunchAfterError" OnExit="error"
+              Condition="($(Replaces)) AND UILevel &gt; 2" />
+      <Custom Action="LaunchAfterCancel" OnExit="cancel"
+              Condition="($(Replaces)) AND UILevel &gt; 2" />
     </InstallExecuteSequence>
   </Package>
 </Wix>
