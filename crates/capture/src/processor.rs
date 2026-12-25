@@ -168,6 +168,19 @@ impl Processor {
         }
     }
 
+    /// Where a part of the desktop lands in the output: left and upper edge,
+    /// width and height. Then the part of the output that the desktop fills.
+    pub fn place(&self, part: RECT) -> ([f32; 4], RECT) {
+        let (x, y) = self.scale;
+        let to = [
+            self.area.left as f64 + part.left as f64 * x,
+            self.area.top as f64 + part.top as f64 * y,
+            (part.right - part.left) as f64 * x,
+            (part.bottom - part.top) as f64 * y,
+        ];
+        (to.map(|v| v as f32), self.area)
+    }
+
     pub fn input(&self, texture: &ID3D11Texture2D) -> Result<ID3D11VideoProcessorInputView> {
         let desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
             FourCC: 0,
@@ -187,8 +200,9 @@ impl Processor {
         Ok(view.unwrap())
     }
 
-    /// Converts `desktop` into surface `index` and draws `cursor` on top,
-    /// given as a view and its rectangle in desktop pixels.
+    /// Converts `desktop` into surface `index`. A `cursor`, given as a view and
+    /// its rectangle in desktop pixels, is drawn on top. See the overlay for
+    /// what that can cost.
     pub fn convert(
         &self,
         desktop: ID3D11VideoProcessorInputView,
@@ -231,7 +245,7 @@ impl Processor {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
 
@@ -268,7 +282,7 @@ mod tests {
     }
 
     /// Creates a texture. Without `bind` the CPU can read it.
-    fn texture(
+    pub(crate) fn texture(
         device: &ID3D11Device,
         (w, h): (u32, u32),
         format: DXGI_FORMAT,
@@ -300,13 +314,18 @@ mod tests {
         }
     }
 
-    const BGRA: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
-    const TARGET: i32 = D3D11_BIND_RENDER_TARGET.0;
-    const ENCODER: i32 = TARGET | D3D11_BIND_VIDEO_ENCODER.0;
+    pub(crate) const BGRA: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
+    pub(crate) const TARGET: i32 = D3D11_BIND_RENDER_TARGET.0;
+    pub(crate) const ENCODER: i32 = TARGET | D3D11_BIND_VIDEO_ENCODER.0;
 
     /// Reads the brightness and the two colour values of a pixel, in the eight
-    /// or ten bits of the texture.
-    fn pixel(target: &crate::Target, from: &ID3D11Texture2D, x: usize, y: usize) -> [u16; 3] {
+    /// or ten bits of the texture. For BGRA it is red, green and blue.
+    pub(crate) fn pixel(
+        target: &crate::Target,
+        from: &ID3D11Texture2D,
+        x: usize,
+        y: usize,
+    ) -> [u16; 3] {
         unsafe {
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             from.GetDesc(&mut desc);
@@ -326,7 +345,7 @@ mod tests {
                     [*row(y).cast::<u16>().add(x), *colour.add(pair), *colour.add(pair + 1)]
                         .map(|value| value >> 6)
                 }
-                DXGI_FORMAT_AYUV => {
+                DXGI_FORMAT_AYUV | BGRA => {
                     let packed = row(y).add(x * 4);
                     [*packed.add(2), *packed.add(1), *packed].map(|value| value as u16)
                 }

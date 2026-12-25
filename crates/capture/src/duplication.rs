@@ -17,13 +17,15 @@ use windows::{
     core::Interface,
 };
 
-use crate::{Error, Grab, Target, cursor::Cursor, processor::Processor};
+use crate::{Error, Grab, Target, cursor::Cursor, overlay::Overlay, processor::Processor};
 
 pub struct Duplication {
     device: ID3D11Device,
     duplication: IDXGIOutputDuplication,
     processor: Processor,
     cursor: Option<Cursor>,
+    /// Draws the cursor. Without it the video processor has to.
+    overlay: Option<Overlay>,
     /// Set until the first picture arrives.
     fresh: bool,
 }
@@ -66,11 +68,13 @@ impl Duplication {
         let from = (target.monitor.width, target.monitor.height);
         let (device, context) = (&target.device, &target.context);
         let processor = Processor::new(device, context, from, turns, to, stretch, surfaces)?;
+        let overlay = if cursor { Overlay::new(device, context, surfaces).ok() } else { None };
         Ok(Self {
             device: target.device.clone(),
             duplication,
             processor,
-            cursor: cursor.then(Cursor::default),
+            cursor: cursor.then(|| Cursor::new(overlay.is_some())),
+            overlay,
             fresh: true,
         })
     }
@@ -79,7 +83,9 @@ impl Duplication {
     pub fn missing(&self) -> Option<&'static str> {
         match &self.processor {
             p if !p.rotates => Some("turn the picture of this monitor upright"),
-            p if !p.blends && self.cursor.is_some() => Some("draw the cursor"),
+            p if !p.blends && self.overlay.is_none() && self.cursor.is_some() => {
+                Some("draw the cursor")
+            }
             _ => None,
         }
     }
@@ -114,11 +120,19 @@ impl Duplication {
             return Ok(Grab::Unchanged);
         }
         let desktop = self.processor.input(&desktop)?;
-        let cursor = match self.cursor.as_ref().and_then(Cursor::visible) {
-            Some((texture, area)) => Some((self.processor.input(texture)?, area)),
-            None => None,
-        };
-        self.processor.convert(desktop, cursor, index)?;
+        let cursor = self.cursor.as_ref().and_then(Cursor::visible);
+        match (cursor, &self.overlay) {
+            (Some(shape), Some(overlay)) => {
+                self.processor.convert(desktop, None, index)?;
+                let (to, bounds) = self.processor.place(shape.area);
+                overlay.draw(index, shape.view, to, bounds);
+            }
+            (Some(shape), None) => {
+                let cursor = (self.processor.input(shape.texture)?, shape.area);
+                self.processor.convert(desktop, Some(cursor), index)?;
+            }
+            (None, _) => self.processor.convert(desktop, None, index)?,
+        }
         self.fresh = false;
         Ok(Grab::New { pictures: info.AccumulatedFrames })
     }

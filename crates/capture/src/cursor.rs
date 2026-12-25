@@ -1,5 +1,5 @@
 //! The mouse cursor. Hardware cursors are not part of the desktop image, so
-//! they are kept as a small texture and drawn by the video processor.
+//! they are kept as a small texture and drawn on every picture.
 
 use windows::{
     Win32::{
@@ -23,14 +23,29 @@ const WHITE: u32 = 0xffff_ffff;
 
 #[derive(Default)]
 pub struct Cursor {
-    texture: Option<ID3D11Texture2D>,
+    /// Whether the colours are multiplied by the alpha. The overlay needs that,
+    /// the video processor the opposite.
+    multiplied: bool,
+    texture: Option<(ID3D11Texture2D, ID3D11ShaderResourceView)>,
     size: (i32, i32),
     at: (i32, i32),
     visible: bool,
     buffer: Vec<u8>,
 }
 
+/// A cursor that is on the screen.
+pub struct Shape<'a> {
+    pub texture: &'a ID3D11Texture2D,
+    pub view: &'a ID3D11ShaderResourceView,
+    /// Its place on the desktop.
+    pub area: RECT,
+}
+
 impl Cursor {
+    pub fn new(multiplied: bool) -> Self {
+        Self { multiplied, ..Self::default() }
+    }
+
     pub fn moved(&mut self, position: &DXGI_OUTDUPL_POINTER_POSITION) {
         self.visible = position.Visible.as_bool();
         if self.visible {
@@ -38,12 +53,12 @@ impl Cursor {
         }
     }
 
-    /// The texture and its place on the desktop, if there is something to see.
-    pub fn visible(&self) -> Option<(&ID3D11Texture2D, RECT)> {
-        let texture = self.texture.as_ref().filter(|_| self.visible)?;
+    /// The cursor, if there is something to see.
+    pub fn visible(&self) -> Option<Shape<'_>> {
+        let (texture, view) = self.texture.as_ref().filter(|_| self.visible)?;
         let (x, y) = self.at;
         let area = RECT { left: x, top: y, right: x + self.size.0, bottom: y + self.size.1 };
-        Some((texture, area))
+        Some(Shape { texture, view, area })
     }
 
     /// Loads a new shape of `bytes` bytes.
@@ -65,7 +80,10 @@ impl Cursor {
                 &mut info,
             )?;
         }
-        let (width, height, pixels) = decode(&info, &self.buffer);
+        let (width, height, mut pixels) = decode(&info, &self.buffer);
+        if self.multiplied {
+            pixels.iter_mut().for_each(|pixel| *pixel = multiply(*pixel));
+        }
         if pixels.is_empty() {
             self.texture = None;
             return Ok(());
@@ -78,7 +96,7 @@ impl Cursor {
             Format: DXGI_FORMAT_B8G8R8A8_UNORM,
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+            BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
             CPUAccessFlags: 0,
             MiscFlags: 0,
         };
@@ -87,18 +105,30 @@ impl Cursor {
             SysMemPitch: width as u32 * 4,
             SysMemSlicePitch: 0,
         };
-        let mut texture = None;
+        let (mut texture, mut view) = (None, None);
         // SAFETY: `pixels` holds width * height values.
-        unsafe { device.CreateTexture2D(&desc, Some(&data), Some(&mut texture))? };
-        self.texture = texture;
+        unsafe {
+            device.CreateTexture2D(&desc, Some(&data), Some(&mut texture))?;
+            let texture = texture.unwrap();
+            device.CreateShaderResourceView(&texture, None, Some(&mut view))?;
+            self.texture = view.map(|view| (texture, view));
+        }
         self.size = (width as i32, height as i32);
         Ok(())
     }
 }
 
+/// Multiplies the colours of a pixel by its alpha.
+fn multiply(pixel: u32) -> u32 {
+    let alpha = pixel >> 24;
+    let [blue, green, red, _] = pixel.to_le_bytes().map(|v| ((v as u32 * alpha + 127) / 255) as u8);
+    u32::from_le_bytes([blue, green, red, alpha as u8])
+}
+
 /// Converts a shape to BGRA. Some cursors, most notably the text cursor,
-/// invert what is below them. The video processor cannot do that, so inverted
-/// pixels become black with a white outline, which is visible on any colour.
+/// invert what is below them. That would need another way of drawing, so
+/// inverted pixels become black with a white outline, which is visible on any
+/// colour.
 fn decode(info: &DXGI_OUTDUPL_POINTER_SHAPE_INFO, data: &[u8]) -> (usize, usize, Vec<u32>) {
     let (width, pitch) = (info.Width as usize, info.Pitch as usize);
     let mono = info.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME.0 as u32;
@@ -172,6 +202,15 @@ mod tests {
         let (w, h, p) = decode(&info, &[0b0011_1111, 0b0100_0100]);
         assert_eq!((w, h), (8, 1));
         assert_eq!(p, [BLACK, WHITE, CLEAR, CLEAR, WHITE, BLACK, WHITE, CLEAR]);
+    }
+
+    #[test]
+    fn colours_are_multiplied_by_the_alpha() {
+        for solid in [BLACK, WHITE, 0xff12_3456] {
+            assert_eq!(multiply(solid), solid);
+        }
+        assert_eq!(multiply(0x00ff_ffff), CLEAR);
+        assert_eq!(multiply(0x80ff_8000), 0x8080_4000);
     }
 
     #[test]

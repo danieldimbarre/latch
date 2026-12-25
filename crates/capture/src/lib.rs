@@ -1,12 +1,14 @@
 //! Screen capture straight into encoder surfaces.
 //!
 //! A frame takes one step on the GPU: the video processor converts the desktop
-//! image to the format of the encoder, scales it if necessary, draws the cursor
-//! and writes into a texture that the encoder reads. None of this touches the 3D
-//! queue, which a game keeps busy, and no frame passes through system memory.
+//! image to the format of the encoder, scales it if necessary and writes into a
+//! texture that the encoder reads. This does not touch the 3D queue, which a
+//! game keeps busy, and no frame passes through system memory. Only a visible
+//! cursor is drawn by the 3D queue, and that is a matter of a few pixels.
 
 mod cursor;
 mod duplication;
+mod overlay;
 mod processor;
 
 use std::fmt;
