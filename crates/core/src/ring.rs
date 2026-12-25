@@ -291,7 +291,9 @@ impl Ring {
             if gap {
                 self.clear();
             }
-            self.evict(packet.dts);
+            // A clip that is about to be frozen can end before this key frame,
+            // but not before the last one.
+            self.evict(self.gops.back().map_or(packet.dts, |g| g.start));
             self.gops.push_back(Gop {
                 base: self.head(),
                 start: packet.dts,
@@ -707,7 +709,7 @@ mod tests {
         assert!(ticks >= 20 * TICKS_PER_SECOND, "clip is shorter than asked for");
         assert!(ticks <= 22 * TICKS_PER_SECOND, "clip is more than one GOP too long");
         assert!(snapshot.samples[0].key);
-        assert!(ring.usage().bytes < 27 * 60 * 20_000);
+        assert!(ring.usage().bytes < 29 * 60 * 20_000);
         check(&snapshot, None, 20_000);
     }
 
@@ -837,8 +839,9 @@ mod tests {
         for job in late {
             job.run(&store).unwrap();
         }
-        // Of 120 MB. The window and the GOPs around it are 10 s of 2 MB each.
-        assert!(store.written.load(Ordering::Relaxed) < 24 << 20);
+        // All frames together are 120 MB. The window and the GOPs around it are
+        // 12 s of 2 MB each.
+        assert!(store.written.load(Ordering::Relaxed) < 28 << 20);
     }
 
     #[test]
@@ -888,32 +891,34 @@ mod tests {
 
     #[test]
     fn a_still_screen_keeps_the_sound_of_the_first_second() {
-        let mut ring = Ring::new(limits(8), 0, false);
-        let frame = TICKS_PER_SECOND * 58 / 100;
-        for n in 0..4000i64 {
-            let now = n * TICKS_PER_SECOND / 50;
-            ring.push(Packet {
-                track: 1,
-                key: true,
-                dts: now - TICKS_PER_SECOND / 6,
-                composition_offset: 0,
-                data: &[1; 40],
-            });
-            // Five frames stay in the encoder.
-            if now / frame != (now - TICKS_PER_SECOND / 50) / frame && now / frame >= 5 {
-                let i = now / frame - 5;
+        // Heartbeats of the recorder: on time, and as late as they can be.
+        for frame in [TICKS_PER_SECOND / 2, TICKS_PER_SECOND * 58 / 100] {
+            let mut ring = Ring::new(limits(8), 0, false);
+            let tick = TICKS_PER_SECOND / 50;
+            for now in (0..4000).map(|n| n * tick) {
                 ring.push(Packet {
-                    track: 0,
-                    key: i % 4 == 0,
-                    dts: i * frame,
+                    track: 1,
+                    key: true,
+                    dts: now - TICKS_PER_SECOND / 6,
                     composition_offset: 0,
-                    data: &[0; 900],
+                    data: &[1; 40],
                 });
+                // Five frames stay in the encoder.
+                let i = now / frame - 5;
+                if now / frame == (now - tick) / frame || i < 0 {
+                    continue;
+                }
+                let (key, dts) = (i % 4 == 0, i * frame);
+                ring.push(Packet { track: 0, key, dts, composition_offset: 0, data: &[0; 900] });
+                // The hotkey can be pressed just before a key frame.
+                for end in [dts - 1, dts].into_iter().filter(|_| i > 40) {
+                    let clip = ring.snapshot(end, 8).unwrap();
+                    assert!(end - clip.start >= 8 * TICKS_PER_SECOND);
+                    let first = clip.samples.iter().find(|s| s.track == 1).unwrap().dts;
+                    assert!(first <= clip.start, "sound starts {} late", first - clip.start);
+                }
             }
         }
-        let snapshot = ring.snapshot(ring.last_video_dts(), 8).unwrap();
-        let first = snapshot.samples.iter().filter(|s| s.track == 1).map(|s| s.dts).min().unwrap();
-        assert!(first <= snapshot.start, "sound starts {} late", first - snapshot.start);
     }
 
     #[test]
