@@ -146,18 +146,13 @@ impl Duplication {
     /// and that can happen a thousand times per second. So it looks again four
     /// times per `frame` of the recording and not at once.
     pub fn next(&mut self, wait: Duration, frame: Duration) -> Result<Option<Picture<'_>>, Error> {
-        let start = Instant::now();
-        loop {
-            let rest = wait.saturating_sub(start.elapsed());
-            if let Some((desktop, count, held)) = self.look(rest)? {
-                return Ok(Some(Picture { source: self, desktop, count, _held: held }));
-            }
-            let rest = wait.saturating_sub(start.elapsed());
-            if rest < Duration::from_millis(1) {
-                return Ok(None);
-            }
-            std::thread::sleep(rest.min(frame / 4));
-        }
+        let found = keep_looking(wait, frame / 4, |rest| self.look(rest))?;
+        Ok(found.map(|(desktop, count, held)| Picture {
+            source: self,
+            desktop,
+            count,
+            _held: held,
+        }))
     }
 
     /// What Windows reports next, or nothing if that does not change the picture.
@@ -208,6 +203,26 @@ impl Duplication {
     }
 }
 
+/// Calls `look` with the time that is left until it finds something or `wait` is
+/// over. Makes a `pause` whenever it comes back early with nothing.
+fn keep_looking<T>(
+    wait: Duration,
+    pause: Duration,
+    mut look: impl FnMut(Duration) -> Result<Option<T>, Error>,
+) -> Result<Option<T>, Error> {
+    let start = Instant::now();
+    loop {
+        if let Some(found) = look(wait.saturating_sub(start.elapsed()))? {
+            return Ok(Some(found));
+        }
+        let rest = wait.saturating_sub(start.elapsed());
+        if rest < Duration::from_millis(1) {
+            return Ok(None);
+        }
+        std::thread::sleep(rest.min(pause));
+    }
+}
+
 /// Size and format of a texture.
 fn kind(texture: &ID3D11Texture2D) -> ((u32, u32), DXGI_FORMAT) {
     let mut desc = D3D11_TEXTURE2D_DESC::default();
@@ -249,6 +264,26 @@ impl Picture<'_> {
 mod tests {
     use super::*;
     use crate::processor::tests::{BGRA, TARGET, pixel, texture};
+
+    /// The mouse moves all the time, and nobody can see its cursor.
+    #[test]
+    fn a_hidden_cursor_does_not_end_the_wait() {
+        let ask = |wait: u64, picture_at: Duration| {
+            let (start, mut looks) = (Instant::now(), 0);
+            let found = keep_looking(Duration::from_millis(wait), Duration::from_millis(4), |_| {
+                looks += 1;
+                Ok((start.elapsed() >= picture_at).then_some(()))
+            });
+            (found.unwrap().is_some(), looks, start.elapsed())
+        };
+        let (found, looks, _) = ask(100, Duration::from_millis(30));
+        assert!(found && (2..15).contains(&looks), "{looks}");
+        let (found, looks, time) = ask(100, Duration::MAX);
+        assert!(!found && (2..40).contains(&looks), "{looks}");
+        assert!(time >= Duration::from_millis(98), "{time:?}");
+        let (found, looks, _) = ask(0, Duration::MAX);
+        assert!(!found && looks == 1);
+    }
 
     /// A new capture first hands over a black texture. And a game may change the
     /// mode right after the size of the monitor was read.
