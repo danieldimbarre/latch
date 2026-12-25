@@ -178,6 +178,7 @@ It is the memory of the card that both share. The more a game waits for it, the 
 | Moving the moment of the capture when pictures are held back, card at 100 % | Lost frames out of 60 fell from 21 to 8, from 7.8 to 3.9 and from 5 to 0.7 in three recordings |
 | Keeping the picture of Windows until the next one | Half of the frames with a full card |
 | First picture of a new Desktop Duplication, still screen | Black in 30 of 30 tries on each of two monitors. The real one came 25 and 29 ms later, 36 ms at most |
+| Opening the conversion of the video engine again | 10 ms and 36 Mc, and the driver never closes 6 events |
 | Sleeping until the screen changes, skipping equal frames | 31 % fewer cycles on the desktop, no change in games |
 | A normal sleep of 20 ms | Can take 31 ms |
 | Asking for the picture in steps of 1 or 4 ms, or at graphics priority 7 | Same loss |
@@ -294,6 +295,7 @@ Mean of two runs each. The encoder needs up to a second to reach its full clock.
 - Encoding a picture while the next one is converted takes 14.2 W when nothing else runs, one after the other 18.3 W, and oneVPL 15.5 W. A tick later the picture is not in the cache of the card any more, so 9 MB more are read per frame. A game does not notice that: 1.69 instead of 1.75 % next to the first kind, and nothing next to the second.
 - Looking for start codes at 32 places together takes 0.35 cycles per byte, one place after the other 2.0. That is 0.07 Mc per frame at 20 Mbps and 0.15 Mc at 45 Mbps.
 - The faster speed setting (6) saves 0.7 Mc, 1.3 ms of the encoder and about 2 W when the card has nothing else to do.
+- 7,600 converted pictures in a row, and 6,300 that the encoder reads itself: memory, handles and video memory do not grow. After opening the encoder 40 or 200 times the memory is the same, as with oneVPL.
 
 **Size at the same quality**, against oneVPL with three B-frames. Four drawn scenes of a game, difference in size at the same PSNR and SSIM:
 
