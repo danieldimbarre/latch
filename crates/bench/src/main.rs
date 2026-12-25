@@ -29,7 +29,7 @@ fn main() {
             Some("--maximum") => config.video.quality = Quality::Maximum,
             Some("--ten-bit") => config.video.ten_bit = true,
             Some("--full-colour") => config.video.full_colour = true,
-            Some(other) if other.starts_with("--") => fail(&format!("unknown option {other}")),
+            Some(other) if other.starts_with('-') => fail(&format!("unknown option {other}")),
             _ => config.save.dir = argument.into(),
         }
     }
