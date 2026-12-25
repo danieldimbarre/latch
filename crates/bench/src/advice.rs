@@ -61,7 +61,7 @@ pub fn advise(report: &Report, config: &Config) -> Config {
     // Megabytes per second, for the quality and the codec that were tested.
     let mbps = trial.speed().map_or(0.0, |s| s.mbps) * GAME;
     let rate = mbps / 8.0 * fps as f32 / report.fps as f32;
-    let need = (rate * new.buffer.seconds as f32) as u64;
+    let need = ((rate * new.buffer.seconds as f32) as u64).min(new.buffer.max_mb as u64);
     // An eighth of the memory is what a replay may take from games.
     let share = report.ram_mb / 8;
     let disk = report.disk.filter(|d| d.write >= rate * DISK_RESERVE && d.free_mb > need);
@@ -230,6 +230,21 @@ mod tests {
             advise(&report, &config).buffer.mode
         };
         assert_eq!((mode(15.0), mode(40.0)), (BufferMode::Ram, BufferMode::Hybrid));
+    }
+
+    #[test]
+    fn a_replay_never_needs_more_than_its_limit() {
+        // 20 minutes of this would be 15 GB, but the limit is 6 GB.
+        let mut trial = trial(Codec::Hevc, Auto, 300.0, 1.0, 0.01);
+        trial.result.as_mut().unwrap().mbps = 40.0;
+        let buffer = |ram_gb: u64, free_mb| {
+            let disk = Some(Disk { write: 900.0, free_mb });
+            let report = Report { ram_mb: ram_gb * 1024, disk, ..report(vec![trial.clone()]) };
+            let new = advise(&report, &Config::default()).buffer;
+            (new.mode, new.max_mb)
+        };
+        assert_eq!(buffer(64, 200_000), (BufferMode::Ram, 6144));
+        assert_eq!(buffer(16, 10_000), (BufferMode::Hybrid, 6144));
     }
 
     #[test]
