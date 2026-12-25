@@ -479,6 +479,25 @@ mod tests {
     }
 
     #[test]
+    fn the_frames_are_those_of_the_proofs() {
+        let stream = Stream::new(&config(1920, 1080, 60, false, true)).unwrap();
+        let mut order = Order::default();
+        let mut frames = 0;
+        for line in crate::expected("frame") {
+            let place = order.next(line.starts_with('1'));
+            let from: Vec<_> = place.from().iter().map(|(n, t)| format!("{n}:{t}")).collect();
+            let from = if from.is_empty() { "-".into() } else { from.join(",") };
+            let header = stream.frame(&place, frames).header;
+            let header: String = header.iter().map(|b| format!("{b:02x}")).collect();
+            let key = (place.number == 0) as u8;
+            let ours = format!("{key} {} {} {from} {header}", place.number, place.texture);
+            assert_eq!(ours, line, "frame {frames}");
+            frames += 1;
+        }
+        assert_eq!(frames, 180);
+    }
+
+    #[test]
     fn a_header_points_at_the_values_that_the_driver_changes() {
         let stream = Stream::new(&config(1920, 1080, 60, false, true)).unwrap();
         let mut order = Order::default();

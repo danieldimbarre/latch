@@ -367,6 +367,20 @@ fn end_of(buffer: &[u8]) -> usize {
     end
 }
 
+/// What the proven models come to, see docs/proofs/Expected.lean. Every line is
+/// one case, and the first word tells its kind.
+#[cfg(test)]
+fn expected(kind: &str) -> impl Iterator<Item = &'static str> {
+    let lines = include_str!("../../../docs/proofs/expected.txt").lines();
+    lines.filter_map(move |line| line.strip_prefix(kind)?.strip_prefix(' '))
+}
+
+#[cfg(test)]
+fn bytes(hex: &str) -> Vec<u8> {
+    let pairs = hex.as_bytes().as_chunks::<2>().0;
+    pairs.iter().map(|p| u8::from_str_radix(str::from_utf8(p).unwrap(), 16).unwrap()).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -474,6 +488,17 @@ mod tests {
             assert_eq!(end_of(&buffer), len);
         }
         assert_eq!(end_of(&[1; 64]), 64);
+    }
+
+    #[test]
+    fn ends_are_those_of_the_proof() {
+        let mut cases = 0;
+        for line in expected("end") {
+            let (end, buffer) = line.split_once(' ').unwrap();
+            assert_eq!(end_of(&bytes(buffer)).to_string(), end, "{buffer}");
+            cases += 1;
+        }
+        assert_eq!(cases, 40);
     }
 
     #[test]

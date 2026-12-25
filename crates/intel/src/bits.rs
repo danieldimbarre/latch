@@ -91,6 +91,19 @@ mod tests {
     }
 
     #[test]
+    fn units_are_escaped_as_in_the_proof() {
+        let mut cases = 0;
+        for line in crate::expected("escape") {
+            let (unit, escaped) = line.split_once(' ').unwrap();
+            let mut bits = Bits { bytes: vec![0, 0, 0, 1], free: 0 };
+            bits.bytes.extend(crate::bytes(unit));
+            assert_eq!(bits.escaped()[4..], crate::bytes(escaped), "{unit}");
+            cases += 1;
+        }
+        assert_eq!(cases, 30);
+    }
+
+    #[test]
     fn start_codes_are_kept_out() {
         let mut bits = Bits::unit(32);
         for byte in [0, 0, 1, 0, 0, 0, 0, 4, 0, 0, 3] {
