@@ -249,7 +249,7 @@ pub struct Hotkeys {
 #[serde(rename_all = "lowercase")]
 pub enum RecordWhen {
     Always,
-    /// Only while the active window covers its whole monitor.
+    /// Only while the active window covers the whole monitor that is recorded.
     Fullscreen,
 }
 

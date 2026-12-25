@@ -343,7 +343,7 @@ impl App {
                 match id {
                     LOOK => self.look(),
                     _ => {
-                        self.fullscreen = foreground::is_fullscreen();
+                        self.fullscreen = self.is_fullscreen();
                         self.update();
                     }
                 }
@@ -424,11 +424,15 @@ impl App {
             self.hook =
                 Some(SetWinEventHook(event, event, None, Some(foreground_changed), 0, 0, flags));
         }
-        self.fullscreen = foreground::is_fullscreen();
+        self.fullscreen = self.is_fullscreen();
+    }
+
+    fn is_fullscreen(&self) -> bool {
+        foreground::is_fullscreen(&self.config.capture.monitor)
     }
 
     fn look(&mut self) {
-        let now = foreground::is_fullscreen();
+        let now = self.is_fullscreen();
         // SAFETY: the window belongs to this thread.
         unsafe {
             if now {
