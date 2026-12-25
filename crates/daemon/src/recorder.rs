@@ -5,18 +5,18 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering::Relaxed},
         mpsc,
     },
     thread::JoinHandle,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use latch_audio::{Engine, counter};
+use latch_audio::{BLOCK, Engine, counter};
 use latch_capture::{Duplication, Grab, Target};
 use latch_core::{
     config::{BufferMode, Config, EncoderPath},
-    media::{AudioFormat, Epoch, Packet, TICKS_PER_SECOND, VideoFormat},
+    media::{AudioFormat, Epoch, Packet, TICKS_PER_AUDIO_SAMPLE, TICKS_PER_SECOND, VideoFormat},
     ring::{BlockStore, Frozen, Limits, Ring, Snapshot, SpillJob},
 };
 use latch_encode::{Backend, Encoded, Encoder, Settings};
@@ -67,7 +67,10 @@ struct Shared {
     /// Why the buffer cannot be written to disk.
     disk: Mutex<Option<String>>,
     audio: Mutex<Vec<AudioFormat>>,
-    /// Number of saves that wait for the present to leave the encoder.
+    /// Decode time of the newest sound that is there for every track. The
+    /// largest value if there is no sound to wait for.
+    sound: AtomicI64,
+    /// Number of saves that wait for the recording to reach the key press.
     waiting: AtomicU32,
     /// Clips that are being written. Short ones do not wait for long ones.
     short: Saves,
@@ -91,9 +94,25 @@ impl Shared {
         self.queue(jobs);
     }
 
-    /// Takes the headers of a new encoder. After a change of GPU they can
-    /// differ, and a clip only has room for one version, so what the old one
-    /// made cannot be used any more.
+    /// Takes sound for one of `tracks` tracks. They come in turn, so with the
+    /// last one a moment is complete.
+    fn hear(&self, track: usize, tracks: usize, dts: i64, data: &[u8]) {
+        let id = track as u8 + 1;
+        self.push(Packet { track: id, key: true, dts, composition_offset: 0, data });
+        if track + 1 == tracks {
+            self.sound.store(dts, Relaxed);
+        }
+    }
+
+    /// Whether the sound up to `end` is there, or none will come. The packet with
+    /// the sound of that moment starts before it.
+    fn heard(&self, end: i64) -> bool {
+        self.sound.load(Relaxed) > end - BLOCK as i64 * TICKS_PER_AUDIO_SAMPLE
+    }
+
+    /// Takes the headers of a new encoder. If they differ, for example after a
+    /// change of GPU, this clears the buffer, because a clip only has room for
+    /// one version.
     fn adopt(&self, format: &VideoFormat) {
         let mut video = self.video.lock().unwrap();
         if video.format.as_ref() == Some(format) {
@@ -173,6 +192,7 @@ impl Recorder {
             video: Default::default(),
             disk: Default::default(),
             audio: Default::default(),
+            sound: AtomicI64::new(i64::MAX),
             waiting: AtomicU32::new(0),
             short: Default::default(),
             long: Default::default(),
@@ -205,14 +225,15 @@ impl Recorder {
         // The monitor may have another size than last time.
         self.shared.video.lock().unwrap().format = None;
         self.stop = Default::default();
+        self.shared.sound.store(i64::MAX, Relaxed);
+        let audio = &self.config.audio;
+        let tracks = audio.tracks.iter().filter(|t| t.enabled).count();
         let sink = {
             let shared = self.shared.clone();
             Box::new(move |track: usize, dts: i64, data: &[u8]| {
-                let track = track as u8 + 1;
-                shared.push(Packet { track, key: true, dts, composition_offset: 0, data });
+                shared.hear(track, tracks, dts, data);
             })
         };
-        let audio = &self.config.audio;
         match Engine::start(&audio.tracks, audio.bitrate_kbps, self.shared.epoch, sink) {
             Ok(engine) => {
                 *self.shared.audio.lock().unwrap() = engine.formats().to_vec();
@@ -238,8 +259,16 @@ impl Recorder {
         self.stop.store(true, Relaxed);
         if let Some(thread) = self.video.take() {
             let _ = thread.join();
+            // The sound of the last frames arrives later than they do.
+            let (started, end) =
+                (Instant::now(), self.shared.ring.lock().unwrap().last_video_dts());
+            while !self.shared.heard(end) && started.elapsed() < Duration::from_millis(300) {
+                std::thread::sleep(Duration::from_millis(15));
+            }
         }
         self.audio = None;
+        // No clip has to wait for more sound.
+        self.shared.sound.store(i64::MAX, Relaxed);
         self.shared.fail(None);
     }
 
@@ -306,32 +335,39 @@ fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> JoinHandle<()> {
         .expect("Windows refused to start a thread")
 }
 
-/// Takes what belongs to the clip out of the ring. Afterwards the recording can
-/// go on, or even end, however long the clip waits for its turn.
+/// Freezes the replay once picture and sound have reached `end`, or right away
+/// without one. A recording that got stuck does not hold the clip up for more
+/// than 0.7 s. Returns the headers of the video and where the clip ends.
+fn hold(
+    shared: &Shared,
+    seconds: Option<u32>,
+    end: Option<i64>,
+) -> (Option<VideoFormat>, Option<Frozen>, i64) {
+    let started = Instant::now();
+    if let Some(end) = end {
+        let complete = || shared.ring.lock().unwrap().last_video_dts() >= end && shared.heard(end);
+        shared.waiting.fetch_add(1, Relaxed);
+        while !complete() && started.elapsed() < Duration::from_millis(700) {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        shared.waiting.fetch_sub(1, Relaxed);
+    }
+    // Both at once, because another encoder may take over at any time.
+    let video = shared.video.lock().unwrap();
+    let ring = shared.ring.lock().unwrap();
+    let end = end.unwrap_or(i64::MAX).min(ring.last_video_dts());
+    (video.format.clone(), ring.freeze(end, seconds.unwrap_or(ring.limits().seconds)), end)
+}
+
+/// Takes a snapshot of what belongs to the clip. After that the recording can
+/// go on or end while the clip waits to be written.
 fn freeze(
     shared: &Shared,
     request: ClipRequest,
     end: Option<i64>,
     frame_ticks: i64,
 ) -> Result<(Span, Vec<u8>, Snapshot), String> {
-    let started = Instant::now();
-    if let Some(end) = end {
-        shared.waiting.fetch_add(1, Relaxed);
-        while shared.ring.lock().unwrap().last_video_dts() < end
-            && started.elapsed() < Duration::from_millis(700)
-        {
-            std::thread::sleep(Duration::from_millis(15));
-        }
-        shared.waiting.fetch_sub(1, Relaxed);
-    }
-    let (video, frozen, end) = {
-        // Both at once, because another encoder may take over at any time.
-        let video = shared.video.lock().unwrap();
-        let ring = shared.ring.lock().unwrap();
-        let end = end.unwrap_or(i64::MAX).min(ring.last_video_dts());
-        let frozen = ring.freeze(end, request.seconds.unwrap_or(ring.limits().seconds));
-        (video.format.clone(), frozen, end)
-    };
+    let (video, frozen, end) = hold(shared, request.seconds, end);
     let snapshot = frozen.and_then(Frozen::index).ok_or("ainda não há nada gravado")?;
     let video = video.ok_or("o encoder não iniciou")?;
     let audio = shared.audio.lock().unwrap().clone();
@@ -809,6 +845,7 @@ mod tests {
             video: Default::default(),
             disk: Default::default(),
             audio: Default::default(),
+            sound: AtomicI64::new(i64::MAX),
             waiting: AtomicU32::new(0),
             short: Default::default(),
             long: Default::default(),
@@ -875,7 +912,66 @@ mod tests {
         assert!(held() > 0);
     }
 
-    /// A disk that is so busy that writes only get through in a hurry.
+    /// Sound arrives later than the picture of the same moment.
+    #[test]
+    fn a_clip_has_sound_until_its_end() {
+        clip_with_late_sound(|shared, end| hold(shared, None, Some(end)));
+    }
+
+    #[test]
+    fn a_clip_has_sound_until_the_recording_stopped() {
+        clip_with_late_sound(|shared, _| {
+            Recorder {
+                shared: shared.clone(),
+                config: Config::default(),
+                stop: Default::default(),
+                video: Some(spawn("video", || ())),
+                audio: None,
+                io: None,
+            }
+            .stop();
+            hold(shared, None, None)
+        });
+    }
+
+    fn clip_with_late_sound(
+        freeze: impl Fn(&Arc<Shared>, i64) -> (Option<VideoFormat>, Option<Frozen>, i64),
+    ) {
+        let shared = shared(mpsc::channel().0, Limits { seconds: 60, max_bytes: 64 * MB });
+        let block = BLOCK as i64 * TICKS_PER_AUDIO_SAMPLE;
+        for n in 0..120 {
+            let dts = n * TICKS_PER_SECOND / 60;
+            let data = &[0; 64];
+            shared.push(Packet { track: 0, key: n == 0, dts, composition_offset: 0, data });
+        }
+        let end = shared.ring.lock().unwrap().last_video_dts();
+        let hear = move |shared: &Shared, range: std::ops::Range<i64>| {
+            for (n, track) in range.flat_map(|n| [(n, 0), (n, 1)]) {
+                shared.hear(track, 2, n * block, &[0; 8]);
+            }
+        };
+        hear(&shared, 0..end / block - 4);
+        let late = shared.clone();
+        let late = spawn("sound", move || {
+            std::thread::sleep(Duration::from_millis(40));
+            hear(&late, end / block - 4..end / block + 2);
+        });
+        let (_, frozen, at) = freeze(&shared, end);
+        late.join().unwrap();
+        assert_eq!(at, end);
+        let clip = frozen.unwrap().index().unwrap();
+        for track in 1..=2 {
+            let last = clip.samples.iter().rfind(|s| s.track == track).unwrap().dts;
+            assert!(last <= end && last + block > end, "track {track} ends too early");
+        }
+        // Without sound only the picture counts.
+        shared.sound.store(i64::MAX, Relaxed);
+        let start = Instant::now();
+        assert!(hold(&shared, None, Some(end)).1.is_some());
+        assert!(start.elapsed() < Duration::from_millis(500));
+    }
+
+    /// A busy disk, on which writes are slow unless they are in a hurry.
     #[derive(Default)]
     struct BusyDisk {
         hurry: AtomicBool,
