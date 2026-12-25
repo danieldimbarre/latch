@@ -3,7 +3,10 @@
 
 use std::collections::VecDeque;
 
-use latch_core::media::{TICKS_PER_SECOND, VideoCodec, VideoFormat};
+use latch_core::{
+    media::{TICKS_PER_SECOND, VideoCodec, VideoFormat},
+    ring::GAP,
+};
 use latch_mux::bitstream;
 
 use crate::{Encoded, Settings, Sink};
@@ -67,8 +70,13 @@ impl Packager {
     pub fn submit(&mut self, pts: i64) -> bool {
         if self.codec != VideoCodec::Av1 {
             // A packet is decoded when the frame `reorder` places before it is
-            // shown, so that every picture is ready in time.
-            if !self.started {
+            // shown, so that every picture is ready in time. If that was before a
+            // standstill, the replay would not notice the gap. So the times begin
+            // again then. Frames that are still on their way keep theirs.
+            let last = self.decode_times.back();
+            if !self.started || last.is_some_and(|last| pts - last > GAP) {
+                let keep = self.decode_times.len().saturating_sub(self.reorder as usize);
+                self.decode_times.truncate(keep);
                 let before = (1..=self.reorder).rev();
                 self.decode_times.extend(before.map(|n| pts - n * self.frame_ticks));
             }
@@ -162,6 +170,27 @@ mod tests {
         }
         deliver(&mut packager, times[7]);
         assert_eq!(seen, times.map(|pts| (pts, 0)));
+    }
+
+    /// The computer slept, or the program was stopped for a while.
+    #[test]
+    fn after_a_standstill_the_times_begin_again() {
+        let mut packager = Packager::new(&SETTINGS);
+        let frame = TICKS_PER_SECOND / 60;
+        let hours = 8 * 3600 * TICKS_PER_SECOND;
+        let shown = |n: i64| n * frame + if n < 30 { 0 } else { hours };
+        let mut seen = Vec::new();
+        for n in 0..60 {
+            assert_eq!(packager.submit(shown(n)), n % 30 == 0);
+            // Three frames are on their way all the time.
+            if n >= 3 {
+                packager.deliver(&[], n % 30 == 3, shown(n - 3), &mut |e| {
+                    seen.push((e.dts, e.composition_offset as i64));
+                });
+            }
+        }
+        let right = (0..57).map(|n| (shown(n) - REORDER * frame, REORDER * frame));
+        assert!(seen.into_iter().eq(right));
     }
 
     /// A driver without B-frames that drops one frame.

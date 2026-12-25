@@ -203,7 +203,7 @@ const LEN_BITS: u32 = 26;
 /// If video is missing for longer than this, the replay starts again when it
 /// comes back. A clip must not jump over time that was not recorded, and sound
 /// without a picture is not kept.
-const GAP: i64 = 5 * TICKS_PER_SECOND;
+pub const GAP: i64 = 5 * TICKS_PER_SECOND;
 /// GOPs before the first one of a clip that can hold sound for it. A still
 /// screen can give only two frames per second. The frames that the encoder holds
 /// back then last longer than a whole GOP, and the sound of that time lies before
