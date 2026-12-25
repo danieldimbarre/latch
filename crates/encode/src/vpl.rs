@@ -234,6 +234,9 @@ impl VplEncoder {
             (VideoCodec::H264, _) => (b"AVC ", 100),
         };
         let depth = if settings.ten_bit { 10 } else { 8 };
+        // For HEVC the runtime subtracts six again for every bit above eight.
+        let extra = if settings.codec == VideoCodec::Hevc { 6 * (depth - 8) } else { 0 };
+        let quantiser = settings.quantiser + extra;
         let mut param = VideoParam {
             AsyncDepth: ASYNC_DEPTH,
             IOPattern: IOPATTERN_IN_VIDEO_MEMORY,
@@ -248,9 +251,9 @@ impl VplEncoder {
             // Every key frame must be a point where a clip can start.
             IdrInterval: (settings.codec == VideoCodec::Hevc) as u16,
             RateControlMethod: RATECONTROL_CQP,
-            QPI: settings.quantiser,
-            QPP: settings.quantiser,
-            QPB: settings.quantiser,
+            QPI: quantiser,
+            QPP: quantiser,
+            QPB: quantiser,
             FrameInfo: FrameInfo {
                 FourCC: fourcc(if settings.ten_bit { b"P010" } else { b"NV12" }),
                 BitDepthLuma: depth,
@@ -343,7 +346,7 @@ impl VplEncoder {
             settings.width,
             settings.height,
             settings.fps,
-            mfx.QPP,
+            mfx.QPP.saturating_sub(extra),
             mfx.GopRefDist.saturating_sub(1),
             if mfx.LowPower == ON { ", fixed function" } else { "" },
             if tools.block_copy { ", intra block copy" } else { "" },
