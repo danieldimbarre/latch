@@ -235,12 +235,14 @@ impl Worker {
         let armed = SetWaitableTimer(timer, &first, PERIOD_MS, None, None, false).is_ok();
         let mut scanned: Option<Instant> = None;
         while !stop.load(Relaxed) {
+            self.read();
+            self.encode(live);
+            // Looking for a program takes several milliseconds. Here they come out
+            // of the time until the next read.
             if scanned.is_none_or(|t| t.elapsed() >= SCAN) {
                 self.scan();
                 scanned = Some(Instant::now());
             }
-            self.read();
-            self.encode(live);
             if armed {
                 WaitForSingleObject(timer, INFINITE);
             } else {
@@ -303,13 +305,18 @@ impl Worker {
     }
 
     fn read(&mut self) {
+        let epoch = self.epoch;
         for track in &mut self.tracks {
-            let timeline = &mut track.timeline;
-            let mut write = |at, frames: &[Frame]| timeline.write(self.epoch.sample(at), frames);
-            if track.stream.as_mut().is_some_and(|s| s.read(&mut write).is_err()) {
+            let write = |at, frames: &[Frame]| track.timeline.write(epoch.sample(at), frames);
+            if track.stream.as_mut().is_some_and(|s| s.read(write).is_err()) {
                 track.stream = None;
             }
-            if track.microphone.as_mut().is_some_and(|m| m.read(&mut write).is_err()) {
+        }
+        // Behind the programs, because a microphone that changes its mode takes some
+        // milliseconds, and Windows keeps its sound much longer.
+        for track in &mut self.tracks {
+            let write = |at, frames: &[Frame]| track.timeline.write(epoch.sample(at), frames);
+            if track.microphone.as_mut().is_some_and(|m| m.read(write).is_err()) {
                 track.microphone = None;
             }
         }
