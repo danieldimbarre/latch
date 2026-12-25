@@ -77,7 +77,7 @@ Key frames, decode times and headers are the same for all and live in `packager.
 
 A recording does not use the 3D part of the card. What it shares with a game is the memory of the card. So the artificial game waits for that memory most of the time, which makes it a hard case: a game that calculates more loses less. The clock of the card times its pictures, so a busy processor hardly changes the result.
 
-The best codec wins that is twice as fast as needed, is not late next to the game, and costs the game no more than the lightest one, apart from the error of the measurement. If several qualify, the interface of the vendor comes before the one of Windows, and then AV1 before HEVC before H.264. If ten bits or full colour are on, only the codecs that come closest to that picture can win. If none qualifies, the frame rate goes down one step. The size of the recording, the speed of the disk and the memory of the computer decide where the buffer goes. Length, quality, monitor, sound and hotkeys are a matter of taste and stay as they are.
+The best codec wins that is twice as fast as needed, is not late next to the game, and costs the game no more than the lightest one, apart from the error of the measurement. If several qualify, the interface of the vendor comes before the one of Windows, and then AV1 before HEVC before H.264. If ten bits or full colour are on, only the codecs that come closest to that picture can win. If none qualifies, the frame rate goes down one step. If not even 30 fps work, the test suggests nothing. The size of the recording, the speed of the disk and the memory of the computer decide where the buffer goes. Length, quality, monitor, sound and hotkeys are a matter of taste and stay as they are.
 
 ## The window
 
