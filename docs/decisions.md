@@ -4,22 +4,26 @@ What Latch does, what was tried and left out, and why. Speeds and sizes are true
 
 ## Principles
 
-- **The game comes first.** The 3D queue and the shader cores of the graphics card are left to it, and writing the buffer gives way to its reads.
+- **The game comes first.** The 3D queue and the shader cores of the graphics card are left to it, except for a drawing as small as the mouse cursor, and writing the buffer gives way to its reads.
 - **No loss of quality.** A faster way that makes a clip look or sound worse stays out.
 - **Tested, not assumed.** An idea counts after a test in native code. It has to save 5 % of the processor cycles of Latch or 10 % of the time to save a clip, or remove a flaw.
 - **No FFmpeg.** It decodes clips in some measurements and is not part of Latch.
 
-Almost all processor time of a recording goes to the video driver and to Windows. The code of Latch takes about 1 %, so faster Rust changes nothing. What helps is to give the driver fewer frames, or less work per frame.
+Almost all processor time of a recording goes to the video driver and to Windows. The code of Latch takes about 1 %, so faster Rust changes next to nothing. What helps is to give the driver fewer frames, or less work per frame.
+
+A test has to look at the card too, next to a game that waits for memory and next to one that calculates. What a game loses follows the bytes that the recording moves in the memory of the card. The speed of the encoder and the size of the file hardly matter for it.
 
 ## In use
 
 ### Picture
 
 - **Desktop Duplication instead of Windows.Graphics.Capture.** It takes fewer cycles, and on a still screen the other one keeps the compositor of Windows busy. In return it loses more frames when the graphics card is full.
-- **A frame goes back to Windows right after the conversion.** Keeping it until the next one halves the captured frames when the card is full.
+- **A frame goes back to Windows as soon as the card has read it.** Keeping it until the next one halves the captured frames when the card is full.
+- **The encoder reads the frame of Windows itself where nothing has to be converted.** That works on an Arc B in full colour with 8 bits, at the size of the screen and without a mouse cursor. It moves the fewest bytes of all ways, so a game loses about half as much. In exchange Windows gets the frame back later, so it stops when the card is too slow.
 - **The capture moves to another moment when Windows holds pictures back.** With a full card this avoids most of the lost frames and costs the game nothing.
 - **Latch sleeps until the screen changes and skips equal frames.** This saves a third of the cycles on the desktop and nothing in a game.
-- **Size, colour and cursor in one step of the video engine.** The 3D queue stays free.
+- **Size and colour in one step of the video engine.** The 3D queue stays free.
+- **The mouse cursor is a small drawing.** The video engine can add it as a second picture, but then the driver of Intel does the whole step with the shader cores, and the slowest frames of a game take an eighth longer. The drawing hardly changes them.
 - **To record only games, Latch looks at the active window every three seconds.** One look takes next to no time, and it also finds a window that grows or moves to the recorded monitor. The event for another active window misses both.
 - **A narrow game can be stretched.** The video processor does it on the way, and the clip fills the screen in every player. The file is about twice as large as one in the size of the game.
 
@@ -27,6 +31,12 @@ Almost all processor time of a recording goes to the video driver and to Windows
 
 - **The interface of the vendor first, the one of Windows second.** The quantiser is the number that sets the quality: a lower one looks better and makes a larger file. With the same one the interface of Windows makes larger files.
 - **oneVPL instead of Direct3D 12 Video.** Same picture for a fifth of the processor time.
+- **The driver of Intel instead of oneVPL, for HEVC on an Arc B.** A quarter to a half less processor time, because the thread that has the frame calls the driver itself. Nobody documents these calls, so they have to pass a [test](architecture.md#the-driver-of-intel) on every computer, and oneVPL stays for everything else.
+- **No B-frames there.** With them a frame has to wait for later ones, and the encoder could not read the picture of Windows. Eight quantisers in turn and three reference frames do better than the B-frames of oneVPL: files are 4 to 7 % smaller at the same mean quality. Latch spends that and more on the picture. The quantiser is 3 lower, so files get larger and nearly every frame looks better.
+- **A picture is encoded while the next one is converted.** Encoding it at once keeps the card awake for longer, which takes about 4 W while nothing else runs. A game loses the same, and a frame comes out one tick later.
+- **The fast setting of the encoder at the two lower qualities.** It takes less time and power, and the files get larger. At the two higher ones the picture counts more.
+- **Start codes are searched for at 32 places together.** HEVC and H.264 mark the parts of a frame with them, and a file has lengths instead. One place after the other took 3 % of the processor time at 45 Mbps. Now it is a fifth of that.
+- **Surfaces for Intel cards have a height that is a multiple of 8.** In full colour the driver spoiled the upper rows of other heights, such as 900.
 - **Constant quality without a bitrate limit.** A hard scene makes the file larger, not worse. The size limit of the buffer then shortens the replay.
 - **Ten bits are a choice.** They come a little closer to the screen at the same size, but a better quality in eight bits does at least as much and costs a game less. H.264 stays at eight, because few players can decode ten.
 - **Full colour is a choice.** The usual formats store one colour for four pixels, so coloured text and thin lines turn grey. HEVC can keep the colour of every pixel, and then comes closer to the colours of the screen than AV1 one step higher, with a smaller file. It costs a game a little more, and not every program opens such a file, so it is off by default.
@@ -37,7 +47,8 @@ Almost all processor time of a recording goes to the video driver and to Windows
 
 ### Sound
 
-- **One thread reads all sources every 20 ms.** Events would wake it six times as often. With longer pauses sound gets lost, because Windows keeps only about 30 ms of a program.
+- **One thread reads all sources every 20 ms.** Events would wake it six times as often. With longer pauses sound gets lost, because Windows keeps only about 30 ms of a program. So another thread opens microphones, which takes longer than that.
+- **A microphone that is off or muted is recorded without the effects of Windows.** They take about half as much processor time as the rest of the recording and change nothing about silence. With any other sound they stay, because without them it would sound different.
 - **A clip waits for its last sound**, and so does a recording that stops. Sound arrives a little later than the picture of the same moment.
 - **The buffer keeps a few seconds more than the replay shows.** The first sound of a clip can lie before its first picture, and a key frame can arrive between the key press and the clip.
 - **The confirmation sound stays out of the clips.** Windows can hide a sound from every recording of programs. The flag for it is in the headers of Windows 10 but not in the documentation, so if it is refused, the sound plays without it. A recording of the whole device, such as the one of a remote desktop, still has the sound.
@@ -61,9 +72,11 @@ Almost all processor time of a recording goes to the video driver and to Windows
 
 | Picture | Reason |
 |---|---|
-| BGRA straight to the encoder, without the conversion | A quarter fewer cycles, but the colours get slightly worse. It also takes more power and works only without scaling |
+| BGRA straight to the encoder, without the conversion | Only in full colour, see above. In the usual formats the colours get slightly worse |
+| A copy of the picture instead of the conversion | A game that calculates loses more, because the 3D queue copies |
 | BGRA through the video engine, or keeping its input views | More cycles, or a gain that is too small |
-| Own shader for size and colour | No clear gain, and it uses the 3D queue |
+| Own shader for size and colour | It moves half of the bytes and a game loses a little less, but its slowest frames get slower, and it uses the 3D queue |
+| The conversion with Direct3D 12 | Same pixels for a quarter fewer cycles, but it takes twice the video memory and more power |
 | The smooth scaling of the driver | Softer picture |
 | Lower or higher priority on the graphics card | Same game, same captured frames |
 | Asking for the picture in short steps, keeping the compositor awake | The same frames are lost when the card is full |
@@ -74,7 +87,10 @@ Almost all processor time of a recording goes to the video driver and to Windows
 | Encoding | Reason |
 |---|---|
 | A thread that waits for the output, or a single thread in oneVPL | More cycles |
-| Other speed settings (`TargetUsage`) | Same processor time, almost the same picture |
+| Other speed settings (`TargetUsage`) in oneVPL | Same processor time, almost the same picture |
+| The fastest setting (7) without oneVPL | Files are a fifth larger at the same quality, and a game loses the same as with 6 |
+| One or two reference frames, without oneVPL | Larger files, and a game loses the same as with three |
+| The middle picture of a group as a reference | Larger files at the same quality |
 | Frames in groups of 4 or 8 | No gain, and late frames with 8 |
 | A key frame every 3 to 6 s | Hardly smaller, and clips start less exactly |
 | Other quantisers per frame type | Worse picture at the same size |
@@ -96,8 +112,14 @@ Almost all processor time of a recording goes to the video driver and to Windows
 | Counting blocks in memory once instead of again and again | Counting takes less than 0.1 % of one core |
 | `target-cpu=native` | Changes only the 1 % that is Latch and stops it from running on other computers |
 
+| Sound | Reason |
+|---|---|
+| Recording every microphone without the effects of Windows | The largest gain that is left, but voices would have more noise |
+| An own AAC encoder, or a faster transform | All sound together is a tenth of the work. No idea saves 5 % |
+
 ## Tested, not built
 
+- **A stretched game recorded at its own size** loses a fifth of what it loses today, because nothing is converted. The clip then says how wide its pixels are. Most players follow that, but some programs do not, and the file does not have the size of the screen.
 - **Reading and writing in turns** saves a clip a little faster on a SATA SSD and much slower on an NVMe SSD. Latch would have to know the drive.
 - **A lower quantiser only for dark frames** works. A lower one for all frames helps them just as much and costs only space.
 
@@ -134,6 +156,7 @@ Nothing here is measured. The choices follow the documentation of NVIDIA.
 
 ## Not tested yet
 
+- The driver of Intel without oneVPL on other cards, and its encoders for AV1 and H.264.
 - Speed, loss in a game and quality with NVIDIA and AMD. `latch-bench` shows the first two in about half a minute.
 - Preset P3 and the quantisers of NVENC.
 - AMF, the direct path of AMD. These cards use the one of Windows.

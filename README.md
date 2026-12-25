@@ -10,7 +10,7 @@ The window and the messages are in Portuguese.
 
 ## What it does
 
-- Records a monitor with Desktop Duplication. The video engine of the graphics card does size, colour and mouse cursor, so the 3D part is left to the game.
+- Records a monitor with Desktop Duplication. The video engine of the graphics card does size and colour, so the 3D part is left to the game.
 - Encodes AV1, HEVC or H.264 with the encoder chip of the card. HEVC can keep the colour of every pixel, which coloured text and thin lines need.
 - Tests your PC with one button and suggests the codec, the frame rate and the place of the buffer.
 - Keeps the buffer **in memory**, **on the disk** or in a **mixed** mode, which uses free memory and gives it back when a game needs it.
@@ -37,7 +37,7 @@ A still desktop at 2560×1440 and 60 fps, on a Ryzen 5 PRO 4650G with an Arc B58
 
 | Card | Interface | State |
 |---|---|---|
-| Intel | oneVPL, from the driver | Tested on an Arc B580 |
+| Intel | oneVPL, from the driver. The driver itself for HEVC on an Arc B | Tested on an Arc B580 |
 | NVIDIA | NVENC, from the driver (522.25 or newer) | Tested only with a simulated driver, **not yet on a real card** |
 | AMD, Qualcomm and others | Media Foundation, from Windows | Tested on the Arc B580, with the encoder that Intel registers in Windows |
 
@@ -95,6 +95,7 @@ cargo test --workspace -- --ignored --test-threads=1
 | `core` | Buffer, configuration, hotkeys, clock, and messages between the programs |
 | `capture` | Screen capture and conversion on the graphics card |
 | `encode` | Video encoders behind one interface |
+| `intel` | HEVC on Arc B cards without oneVPL |
 | `audio` | Sound tracks with WASAPI and the AAC encoder of Windows |
 | `mux` | MP4 header around the blocks of the buffer |
 | `daemon` | `latch.exe`: icon, hotkeys, recording and clips |
