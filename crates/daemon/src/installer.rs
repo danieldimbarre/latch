@@ -16,10 +16,13 @@ use windows::{
     core::Result,
 };
 
-/// A save that is under way may take a while on a slow disk.
-const PATIENCE_MS: u32 = 20_000;
+/// How long the settings window may take to close.
+const WINDOW_MS: u32 = 20_000;
+/// The daemon finishes its clips first. One of several gigabytes takes about a
+/// minute, and another one may be waiting.
+const DAEMON_MS: u32 = 180_000;
 
-/// Closes the settings window and the daemon, and waits until both are gone.
+/// Closes the settings window and the daemon, and waits for each of them to end.
 pub fn close_everything() {
     // SAFETY: the window may vanish at any time, which only gives errors.
     unsafe {
@@ -28,7 +31,7 @@ pub fn close_everything() {
             GetWindowThreadProcessId(window, Some(&mut id));
             let process = open(id);
             let _ = PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0));
-            wait(process);
+            wait(process, WINDOW_MS);
         }
     }
     let pipe = std::fs::OpenOptions::new().read(true).write(true).open(ipc::pipe_name());
@@ -40,7 +43,7 @@ pub fn close_everything() {
         open(id)
     };
     if ipc::send(&mut pipe, &Request::Quit).is_ok() {
-        wait(process);
+        wait(process, DAEMON_MS);
     }
 }
 
@@ -49,11 +52,11 @@ fn open(id: u32) -> Result<HANDLE> {
     unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, id) }
 }
 
-fn wait(process: Result<HANDLE>) {
+fn wait(process: Result<HANDLE>, limit_ms: u32) {
     let Ok(process) = process else { return };
     // SAFETY: the handle is open until it is closed here.
     unsafe {
-        WaitForSingleObject(process, PATIENCE_MS);
+        WaitForSingleObject(process, limit_ms);
         let _ = CloseHandle(process);
     }
 }
