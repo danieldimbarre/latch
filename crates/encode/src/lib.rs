@@ -199,7 +199,7 @@ impl Backend {
         let full_colour = settings.full_colour
             && settings.codec == VideoCodec::Hevc
             && self != Self::MediaFoundation;
-        most((ten_bit, full_colour), |(ten_bit, full_colour)| -> Result<Box<dyn Encoder>, Error> {
+        let open = |(ten_bit, full_colour)| -> Result<Box<dyn Encoder>, Error> {
             let settings = &Settings { ten_bit, full_colour, ..*settings };
             if (ten_bit || full_colour) && !converts(device, settings.input_format()) {
                 let detail = "the GPU cannot turn the screen into this format".into();
@@ -211,7 +211,12 @@ impl Backend {
                 Self::Nvenc => Box::new(nvenc::NvencEncoder::new(device, settings)?),
                 Self::MediaFoundation => Box::new(mf::MfEncoder::new(device, settings)?),
             })
-        })
+        };
+        match self {
+            // oneVPL takes over from this one, and it may manage all that is wanted.
+            Self::Intel => open((ten_bit, full_colour)),
+            _ => most((ten_bit, full_colour), open),
+        }
     }
 }
 
