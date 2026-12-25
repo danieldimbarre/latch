@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use eframe::egui::{self, CursorIcon, Key, Sense, Ui, WidgetInfo, pos2, vec2};
 use latch_core::{
-    config::{BufferMode, Codec, Config, EncoderPath, Quality, RecordWhen, Resolution},
+    config::{Buffer, BufferMode, Codec, Config, EncoderPath, Quality, RecordWhen, Resolution},
     hotkey::Hotkey,
     ipc::{Monitor, Request, State},
 };
@@ -291,6 +291,14 @@ fn duration(app: &mut App, ui: &mut Ui, state: &State) {
     ui.add_space(20.0);
 }
 
+/// How many seconds the limit leaves of the replay, at `rate` megabytes per
+/// second. `None` if all of it fits.
+fn shortened(buffer: &Buffer, rate: f64) -> Option<u32> {
+    let seconds = (buffer.max_mb as f64 / rate) as u32;
+    let round = if seconds < 60 { seconds } else { seconds / 60 * 60 };
+    (seconds < buffer.seconds).then_some(round)
+}
+
 /// What the replay takes up at its full length, measured on what is held now.
 fn cost(app: &mut App, ui: &mut Ui, state: &State) {
     let (used, status) = (&state.config, &state.status);
@@ -301,14 +309,12 @@ fn cost(app: &mut App, ui: &mut Ui, state: &State) {
         && status.bitrate_kbps > 0
         && (&used.capture, &used.video) == (&app.draft.capture, &app.draft.video);
     let per_second = status.bitrate_kbps as f64 * 1000.0 / 8.0 / (1024.0 * 1024.0);
-    // The buffer keeps up to this many seconds more than the replay.
-    let extra = 8.0;
-    let total = per_second * (buffer.seconds as f64 + extra);
-    if known && total > buffer.max_mb as f64 {
-        let minutes = (buffer.max_mb as f64 / per_second - extra) as u32 / 60;
-        let fits = length::name(minutes.max(1) * 60);
-        let limit = size(buffer.max_mb as f64);
-        let words = format!("No limite de {limit} cabem cerca de {fits}.");
+    let limit = buffer.max_mb as f64;
+    // The buffer keeps up to 8 seconds more than the replay, if there is room.
+    let total = per_second * (buffer.seconds as f64 + 8.0);
+    if known && let Some(seconds) = shortened(buffer, per_second) {
+        let fits = length::name(seconds);
+        let words = format!("No limite de {} cabem cerca de {fits}.", size(limit));
         let rect = note(ui, WARN, &words);
         // With some room, because a game takes more space than a desktop.
         let enough = AMOUNTS.into_iter().find(|a| *a as f64 >= total * 1.2);
@@ -319,6 +325,7 @@ fn cost(app: &mut App, ui: &mut Ui, state: &State) {
         }
         return;
     }
+    let total = total.min(limit);
     let held = match buffer.mode {
         BufferMode::Ram => " na memória".into(),
         BufferMode::Disk => " no SSD".into(),
@@ -652,6 +659,16 @@ fn hotkey(app: &mut App, ui: &mut Ui, state: &State, index: usize, name: &str, h
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_replay_that_does_not_fit_is_shortened() {
+        let shortened = |seconds, max_mb, rate| {
+            super::shortened(&Buffer { seconds, max_mb, ..Buffer::default() }, rate)
+        };
+        // There is only no room for what the buffer keeps on top.
+        assert_eq!((shortened(60, 256, 4.0), shortened(1200, 6144, 5.1)), (None, None));
+        assert_eq!((shortened(60, 256, 4.4), shortened(1200, 6144, 5.2)), (Some(58), Some(1140)));
+    }
 
     #[test]
     fn sizes_can_be_read_and_typed() {
