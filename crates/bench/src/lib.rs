@@ -35,11 +35,17 @@ pub struct Speed {
     pub fps: f32,
     /// Processor time per frame in microseconds, on all cores together.
     pub cpu_us: f32,
+    /// Size of the recording in megabits per second.
+    pub mbps: f32,
     /// Share of the frames that were on time next to a game.
     pub kept: f32,
     /// Share of its frame rate that a game loses. Missing if the processor was too
     /// busy to measure it.
     pub game: Option<f32>,
+    /// Whether the GPU could do ten bits per colour, if they were asked for.
+    pub ten_bit: bool,
+    /// Whether it could keep the colour of every pixel, if that was asked for.
+    pub full_colour: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]

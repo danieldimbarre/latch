@@ -1,6 +1,6 @@
 //! Turns measurements into a configuration.
 
-use latch_core::config::{BufferMode, Codec, Config, EncoderPath};
+use latch_core::config::{BufferMode, Config, EncoderPath};
 
 use crate::{Report, Speed, Trial};
 
@@ -14,8 +14,8 @@ const KEPT: f32 = 0.95;
 /// A disk must be this much faster than the replay, so that writing it leaves
 /// room for games.
 const DISK_RESERVE: f32 = 5.0;
-/// What a game takes per pixel and frame at high quality.
-const BITS_PER_PIXEL: f32 = 0.15;
+/// How much larger the recording of a game is than that of the test.
+const GAME: f32 = 2.5;
 
 impl Trial {
     fn speed(&self) -> Option<&Speed> {
@@ -30,15 +30,20 @@ fn best(report: &Report, fps: u32) -> Option<&Trial> {
         let kept = |s: &Speed| s.kept * report.fps as f32 >= fps as f32 * KEPT;
         t.speed().is_some_and(|s| s.fps >= fps as f32 * RESERVE && kept(s))
     };
+    let mut trials: Vec<_> = report.trials.iter().filter(fits).collect();
+    // Whoever asks for a better picture pays for it, so only what comes closest
+    // to it counts. Full colour makes the greater difference.
+    let picture = |t: &&Trial| t.speed().map(|s| (s.full_colour, s.ten_bit));
+    let best = trials.iter().map(picture).max();
+    trials.retain(|t| Some(picture(t)) == best);
     // What was not measured only wins if nothing was.
     let loss = |t: &&Trial| t.speed().and_then(|s| s.game).unwrap_or(f32::INFINITY);
-    let lightest = report.trials.iter().filter(fits).map(|t| loss(&t)).fold(f32::INFINITY, f32::min);
-    let light = |t: &&Trial| loss(t) <= lightest + NOISE;
-    // The interface of the GPU vendor comes first: through Windows the same
-    // quality takes more space. Then the better codec, for the same reason.
-    // `Codec` lists them in that order.
-    let order = |t: &&Trial| (t.path != EncoderPath::Auto, t.codec as u8);
-    report.trials.iter().filter(fits).filter(light).min_by_key(order)
+    let lightest = trials.iter().map(loss).fold(f32::INFINITY, f32::min);
+    trials.retain(|t| loss(t) <= lightest + NOISE);
+    // Then comes the interface of the GPU vendor, because files made through
+    // Windows are larger at the same quantiser, and last the better codec, which
+    // also saves space. `Codec` lists them in that order.
+    trials.into_iter().min_by_key(|t| (t.path != EncoderPath::Auto, t.codec as u8))
 }
 
 /// The configuration that suits this PC. What is a matter of taste stays as it
@@ -46,20 +51,16 @@ fn best(report: &Report, fps: u32) -> Option<&Trial> {
 pub fn advise(report: &Report, config: &Config) -> Config {
     let mut new = config.clone();
     let slower = [120, 90, 60, 30].into_iter().filter(|fps| *fps < config.capture.fps);
-    for fps in std::iter::once(config.capture.fps).chain(slower) {
-        if let Some(trial) = best(report, fps) {
-            new.capture.fps = fps;
-            new.video.codec = trial.codec;
-            new.video.encoder = trial.path;
-            break;
-        }
-    }
-    if new.video.codec == Codec::H264 {
-        new.video.ten_bit = false;
-    }
+    let mut every = std::iter::once(config.capture.fps).chain(slower);
+    let found = every.find_map(|fps| best(report, fps).map(|trial| (fps, trial)));
+    let Some((fps, trial)) = found else { return new };
+    new.capture.fps = fps;
+    new.video.codec = trial.codec;
+    new.video.encoder = trial.path;
 
-    let pixels = report.width as f32 * report.height as f32 * new.capture.fps as f32;
-    let rate = pixels * BITS_PER_PIXEL / 8.0 / 1e6;
+    // Megabytes per second, for the quality and the codec that were tested.
+    let mbps = trial.speed().map_or(0.0, |s| s.mbps) * GAME;
+    let rate = mbps / 8.0 * fps as f32 / report.fps as f32;
     let need = (rate * new.buffer.seconds as f32) as u64;
     // An eighth of the memory is what a replay may take from games.
     let share = report.ram_mb / 8;
@@ -88,7 +89,6 @@ pub enum Change {
     Codec,
     Encoder,
     Fps,
-    TenBit,
     Mode,
     Memory,
     KeepFree,
@@ -101,7 +101,6 @@ pub fn changes(from: &Config, to: &Config) -> Vec<Change> {
         (Change::Codec, from.video.codec != to.video.codec),
         (Change::Encoder, from.video.encoder != to.video.encoder),
         (Change::Fps, from.capture.fps != to.capture.fps),
-        (Change::TenBit, from.video.ten_bit != to.video.ten_bit),
         (Change::Mode, from.buffer.mode != to.buffer.mode),
         (Change::Memory, hybrid && from.buffer.ram_mb != to.buffer.ram_mb),
         (Change::KeepFree, hybrid && from.buffer.keep_free_mb != to.buffer.keep_free_mb),
@@ -114,11 +113,15 @@ pub fn changes(from: &Config, to: &Config) -> Vec<Change> {
 
 #[cfg(test)]
 mod tests {
+    use latch_core::config::Codec;
+
     use super::*;
     use crate::Disk;
 
     fn trial(codec: Codec, path: EncoderPath, fps: f32, kept: f32, game: f32) -> Trial {
-        Trial { codec, path, result: Ok(Speed { fps, cpu_us: 50.0, kept, game: Some(game) }) }
+        let (game, ten_bit, full_colour) = (Some(game), false, false);
+        let speed = Speed { fps, cpu_us: 50.0, mbps: 15.0, kept, game, ten_bit, full_colour };
+        Trial { codec, path, result: Ok(speed) }
     }
 
     fn report(trials: Vec<Trial>) -> Report {
@@ -170,12 +173,30 @@ mod tests {
     fn a_slow_encoder_records_fewer_frames() {
         let mut trials = vec![trial(Codec::H264, Windows, 70.0, 0.9, 0.01)];
         trials.push(Trial { codec: Codec::Av1, path: Auto, result: Err("no".into()) });
-        let mut config = Config::default();
-        config.video.ten_bit = true;
-        let new = advise(&report(trials), &config);
+        let new = advise(&report(trials), &Config::default());
         assert_eq!((new.capture.fps, new.video.codec), (30, Codec::H264));
         assert_eq!(new.video.encoder, Windows);
-        assert!(!new.video.ten_bit);
+    }
+
+    #[test]
+    fn a_better_picture_may_cost_more() {
+        let mut trials = vec![
+            trial(Codec::Av1, Auto, 300.0, 1.0, 0.02),
+            trial(Codec::Hevc, Auto, 300.0, 1.0, 0.03),
+            trial(Codec::H264, Auto, 300.0, 1.0, 0.01),
+        ];
+        let advised =
+            |trials: &[Trial]| advise(&report(trials.to_vec()), &Config::default()).video.codec;
+        assert_eq!(advised(&trials), Codec::H264);
+        for trial in &mut trials[..2] {
+            trial.result.as_mut().unwrap().ten_bit = true;
+        }
+        assert_eq!(advised(&trials), Codec::Av1);
+        trials[1].result.as_mut().unwrap().full_colour = true;
+        assert_eq!(advised(&trials), Codec::Hevc);
+        // Unless it does not keep up.
+        trials[1].result.as_mut().unwrap().kept = 0.5;
+        assert_eq!(advised(&trials), Codec::Av1);
     }
 
     #[test]
@@ -195,7 +216,20 @@ mod tests {
     #[test]
     fn nothing_that_works_changes_nothing() {
         let new = advise(&report(Vec::new()), &Config::default());
-        assert_eq!(new.video, Config::default().video);
+        assert_eq!(new, Config::default());
+    }
+
+    #[test]
+    fn a_larger_recording_does_not_fit_into_memory() {
+        let mut config = Config::default();
+        config.buffer.seconds = 600;
+        let mode = |mbps| {
+            let mut trial = trial(Codec::Av1, Auto, 300.0, 1.0, 0.01);
+            trial.result.as_mut().unwrap().mbps = mbps;
+            let report = Report { ram_mb: 32 * 1024, ..report(vec![trial]) };
+            advise(&report, &config).buffer.mode
+        };
+        assert_eq!((mode(15.0), mode(40.0)), (BufferMode::Ram, BufferMode::Hybrid));
     }
 
     #[test]
@@ -203,7 +237,8 @@ mod tests {
         let mode = |ram_gb: u64, seconds, disk: Option<Disk>| {
             let mut config = Config::default();
             config.buffer.seconds = seconds;
-            let report = Report { ram_mb: ram_gb * 1024, disk, ..report(Vec::new()) };
+            let trials = vec![trial(Codec::Av1, Auto, 300.0, 1.0, 0.01)];
+            let report = Report { ram_mb: ram_gb * 1024, disk, ..report(trials) };
             let new = advise(&report, &config).buffer;
             (new.mode, new.ram_mb, new.max_mb)
         };

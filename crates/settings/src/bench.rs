@@ -334,9 +334,6 @@ fn words(change: Change, from: &Config, to: &Config) -> (&'static str, String, S
             EncoderPath::Windows => "Windows".into(),
         }),
         Change::Fps => both("Quadros por segundo", &|c| c.capture.fps.to_string()),
-        Change::TenBit => both("Cor de 10 bits", &|c| {
-            if c.video.ten_bit { "Ligada".into() } else { "Desligada".into() }
-        }),
         Change::Mode => both("Onde guardar", &|c| place(c.buffer.mode).into()),
         Change::Memory => both("Memória máxima", &|c| size(c.buffer.ram_mb as f64)),
         Change::KeepFree => {

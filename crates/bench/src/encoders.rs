@@ -7,13 +7,16 @@ use latch_core::{
     config::{Codec, Config, EncoderPath},
     media::TICKS_PER_SECOND,
 };
-use latch_encode::{Backend, Encoder, Settings, backends};
+use latch_encode::{Backend, Encoder, GOP_SECONDS, Settings, backends};
 use windows::Win32::Graphics::{
     Direct3D11::{
         D3D11_BIND_RENDER_TARGET, D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC,
         D3D11_USAGE_DEFAULT, ID3D11Texture2D,
     },
-    Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC},
+    Dxgi::Common::{
+        DXGI_FORMAT_AYUV, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_P010, DXGI_FORMAT_Y410,
+        DXGI_SAMPLE_DESC,
+    },
 };
 
 use crate::{
@@ -64,8 +67,8 @@ pub fn run(
             width: size.0,
             height: size.1,
             fps: config.capture.fps,
-            ten_bit: false,
-            full_colour: false,
+            ten_bit: config.video.ten_bit,
+            full_colour: config.video.full_colour,
             quantiser: config.video.quality.quantiser(*codec),
         };
         let result = attempt(*backend, &target, &settings, config.video.stretch, &film, &clock);
@@ -121,6 +124,9 @@ struct Recording<'a> {
     surface: usize,
     /// Frames that showed the last picture again.
     repeated: usize,
+    /// Number and size of the frames that have come out, first the usual ones,
+    /// then the key frames.
+    written: [(usize, usize); 2],
 }
 
 impl Recording<'_> {
@@ -136,7 +142,12 @@ impl Recording<'_> {
         }
         let pts = self.frames as i64 * TICKS_PER_SECOND / self.fps as i64;
         self.frames += 1;
-        self.encoder.encode(self.surface, pts, &mut |_| {})
+        let written = &mut self.written;
+        self.encoder.encode(self.surface, pts, &mut |unit| {
+            let (count, bytes) = &mut written[unit.key as usize];
+            *count += 1;
+            *bytes += unit.data.len();
+        })
     }
 
     /// Records at normal speed.
@@ -160,6 +171,7 @@ fn attempt(
     clock: &Clock,
 ) -> Result<Speed, Error> {
     let encoder = backend.open(&target.device, settings)?;
+    let format = encoder.input_format();
     let processor = Processor::new(
         &target.device,
         &target.context,
@@ -177,6 +189,7 @@ fn attempt(
         frames: 0,
         surface: 0,
         repeated: 0,
+        written: Default::default(),
     };
     // The first frames wake the GPU up and are not counted.
     recording.walk(Duration::from_millis(100))?;
@@ -193,11 +206,19 @@ fn attempt(
         }
     }
 
-    let first = recording.frames;
+    let (first, (count, bytes)) = (recording.frames, recording.written[0]);
     let mut walked = Ok(());
     let spent = clock.time(|| walked = recording.walk(WALK));
     walked?;
     let cpu_us = spent / (recording.frames - first) as f64;
+    // This was too short to have its share of the key frames, which are much
+    // larger, so all of them count that came until now.
+    let mean = |count: usize, bytes: usize| bytes as f64 / count.max(1) as f64;
+    let [usual, keys] = recording.written;
+    let often = 1.0 / GOP_SECONDS as f64;
+    let mbps = 8.0 / 1e6
+        * (mean(usual.0 - count, usual.1 - bytes) * (settings.fps as f64 - often)
+            + mean(keys.0, keys.1) * often);
 
     // Taking turns, and turns in going first, cancels out what changes slowly.
     let game = Game::start(&target.device)?;
@@ -229,7 +250,10 @@ fn attempt(
     Ok(Speed {
         fps: fps as f32,
         cpu_us: cpu_us as f32,
+        mbps: mbps as f32,
         kept: (shown as f64 / due).min(1.0) as f32,
         game,
+        ten_bit: matches!(format, DXGI_FORMAT_P010 | DXGI_FORMAT_Y410),
+        full_colour: matches!(format, DXGI_FORMAT_AYUV | DXGI_FORMAT_Y410),
     })
 }

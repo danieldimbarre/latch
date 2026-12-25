@@ -17,6 +17,7 @@ mod vpl_sys;
 use std::fmt;
 
 use latch_core::media::{VideoCodec, VideoFormat};
+pub use packager::GOP_SECONDS;
 use windows::{
     Win32::Graphics::{
         Direct3D11::*,
