@@ -8,6 +8,7 @@
 //! an [`Encoder`], a variant of [`Backend`] and a place in [`backends`].
 
 mod check;
+mod direct;
 mod intel;
 mod mf;
 mod nvenc;
@@ -20,6 +21,7 @@ mod vpl_sys;
 use std::fmt;
 
 pub use check::check;
+pub use direct::Direct;
 use latch_core::media::{VideoCodec, VideoFormat};
 /// Version of [`Backend::Intel`]. What an older one could do says nothing.
 pub use latch_intel::REVISION as INTEL_REVISION;
