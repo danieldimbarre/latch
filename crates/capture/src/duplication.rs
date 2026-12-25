@@ -33,8 +33,8 @@ pub struct Duplication {
     cursor: Option<Cursor>,
     /// Draws the cursor. Without it the video processor has to.
     overlay: Option<Overlay>,
-    /// Set until the first picture arrives.
-    fresh: bool,
+    /// Whether the first picture has arrived.
+    started: bool,
 }
 
 /// A new picture of the screen. Windows gets it back when this is dropped, and
@@ -94,8 +94,14 @@ impl Duplication {
             adapt,
             cursor: cursor.then(|| Cursor::new(overlay.is_some())),
             overlay,
-            fresh: true,
+            started: false,
         })
+    }
+
+    /// Whether the first picture has arrived. That takes about two frames, even if
+    /// nothing moves on the screen.
+    pub fn started(&self) -> bool {
+        self.started
     }
 
     /// What this capture needs but the driver cannot do.
@@ -122,19 +128,22 @@ impl Duplication {
             Err(e) => return Err(e.into()),
         }
         let held = Held(self.duplication.clone());
-        let mut changed = info.LastPresentTime != 0 || self.fresh;
+        let new = info.LastPresentTime != 0;
+        let mut changed = new;
         if let Some(cursor) = &mut self.cursor
             && info.LastMouseUpdateTime != 0
         {
+            let before = cursor.visible().is_some();
             cursor.moved(&info.PointerPosition);
             if info.PointerShapeBufferSize > 0 {
                 cursor.load(&self.device, &self.duplication, info.PointerShapeBufferSize)?;
             }
-            changed = true;
+            // A new capture begins with the cursor on a black picture.
+            changed |= self.started && (before || cursor.visible().is_some());
         }
         let Some(resource) = resource.filter(|_| changed) else { return Ok(None) };
         let desktop: ID3D11Texture2D = resource.cast()?;
-        if info.LastPresentTime != 0 || self.fresh {
+        if new {
             let (size, _) = kind(&desktop);
             if size != self.processor.raw {
                 // The mode has changed after the size of the monitor was read.
@@ -144,7 +153,7 @@ impl Duplication {
             // The cursor shows up in its new place with the next picture.
             return Ok(None);
         }
-        self.fresh = false;
+        self.started = true;
         Ok(Some(Picture { source: self, desktop, count: info.AccumulatedFrames, _held: held }))
     }
 
@@ -189,5 +198,46 @@ impl Picture<'_> {
             (None, _) => processor.convert(desktop, None, index)?,
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::processor::tests::{BGRA, TARGET, pixel, texture};
+    use std::time::Instant;
+
+    /// A new capture first hands over a black texture. And a game may change the
+    /// mode right after the size of the monitor was read.
+    #[test]
+    #[ignore = "needs a desktop that is not black"]
+    fn the_first_picture_is_the_screen() {
+        for wrong in [false, true] {
+            let mut target = Target::open("").unwrap();
+            let size = (target.monitor.width, target.monitor.height);
+            if wrong {
+                (target.monitor.width, target.monitor.height) = (1100, 1080);
+            }
+            let surface = texture(&target.device, size, BGRA, TARGET, None).unwrap();
+            let surfaces = std::slice::from_ref(&surface);
+            let mut capture = Duplication::new(&target, size, false, surfaces, true).unwrap();
+            let opened = Instant::now();
+            assert!(!capture.started());
+            loop {
+                assert!(opened.elapsed() < Duration::from_secs(2), "no picture");
+                if let Some(picture) = capture.next(Duration::from_millis(100)).unwrap() {
+                    assert!(picture.source.processor.same);
+                    picture.convert(0).unwrap();
+                    break;
+                }
+            }
+            println!("the first picture took {:.1?}", opened.elapsed());
+            assert!(capture.started());
+            let points = (0..64).map(|i| {
+                let at = |size: u32, n: u32| (size / 16 + size / 8 * n) as usize;
+                pixel(&target, &surface, at(size.0, i % 8), at(size.1, i / 8))
+            });
+            assert!(points.into_iter().any(|p| p != [0; 3]), "a black picture");
+        }
     }
 }

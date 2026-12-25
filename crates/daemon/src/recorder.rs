@@ -672,6 +672,33 @@ impl Direct {
     }
 }
 
+/// What to do while no new picture comes.
+#[derive(Debug, PartialEq, Eq)]
+enum Still {
+    Wait,
+    /// Encode the last picture again.
+    Repeat,
+    /// Capture it again, because only the encoder has seen it.
+    Fetch,
+}
+
+/// Decides this for a time `since` the last encoded picture. If that is `gone`,
+/// there is only an older one to repeat. A capture that is not `ready` has yet to
+/// deliver its first picture, which will be the newest one.
+fn still(since: i64, gone: bool, ready: bool, may_skip: bool) -> Still {
+    let due = match (gone, may_skip) {
+        (true, _) if !ready => AWAY,
+        (_, true) => HEARTBEAT,
+        (true, false) => HEARTBEAT / 10,
+        (false, false) => 0,
+    };
+    match gone && ready {
+        _ if since < due => Still::Wait,
+        true => Still::Fetch,
+        false => Still::Repeat,
+    }
+}
+
 /// What the encoder gets told. The video has the size of the screen or what the
 /// configuration makes of it, or the `size` of the recording so far.
 pub fn settings(config: &Config, monitor: &Monitor, size: Option<(u32, u32)>) -> Settings {
@@ -903,23 +930,18 @@ impl<'a> VideoThread<'a> {
             }
             // Nothing new. The last picture is encoded again now and then.
             let Some(surface) = last else { continue };
-            let due = match (gone, may_skip) {
-                (true, _) if capture.is_none() => AWAY,
-                (_, true) => HEARTBEAT,
-                (true, false) => HEARTBEAT / 10,
-                (false, false) => 0,
-            };
-            if now - sent < due {
-                continue;
+            let ready = capture.as_ref().is_some_and(Duplication::started);
+            match still(now - sent, gone, ready, may_skip) {
+                Still::Wait => {}
+                Still::Fetch => {
+                    (capture, retry, lost) = (None, Instant::now(), Instant::now());
+                    self.direct.flow = 0;
+                }
+                Still::Repeat => {
+                    (sent, gone) = (now, false);
+                    self.encode(encoder, |e, sink| e.encode(surface, now, sink))?;
+                }
             }
-            if std::mem::take(&mut gone) && capture.is_some() {
-                // A new capture begins with the picture that is on the screen.
-                (capture, retry, lost) = (None, Instant::now(), Instant::now());
-                self.direct.flow = 0;
-                continue;
-            }
-            sent = now;
-            self.encode(encoder, |e, sink| e.encode(surface, now, sink))?;
         }
         self.encode(encoder, |e, sink| e.flush(sink))
     }
@@ -1107,6 +1129,25 @@ mod tests {
         assert!((Direct::TOO_SLOW - 1..=Direct::TOO_SLOW).contains(&needed));
         assert_eq!(flow(&mut direct, Direct::REST - 1), 0);
         assert!(flow(&mut direct, 100) > 90, "it is tried again later");
+    }
+
+    #[test]
+    fn a_picture_that_only_the_encoder_has_seen_comes_back() {
+        let ms = |ms: i64| ms * TICKS_PER_SECOND / 1000;
+        // The first moment at which something happens, and what.
+        let next = |gone, ready, may_skip| {
+            let at = (0..).find(|&at| still(ms(at), gone, ready, may_skip) != Still::Wait);
+            (at.unwrap(), still(ms(at.unwrap()), gone, ready, may_skip))
+        };
+        assert_eq!(next(false, true, true), (500, Still::Repeat));
+        assert_eq!(next(true, true, true), (500, Still::Fetch));
+        // Until the new capture delivers, the older picture must not come back. But
+        // the replay would start again if nothing came for much longer.
+        assert_eq!(next(true, false, true), (2000, Still::Repeat));
+        // Somebody saves a clip and waits for the last picture.
+        assert_eq!(next(false, true, false), (0, Still::Repeat));
+        assert_eq!(next(true, true, false), (50, Still::Fetch));
+        assert_eq!(next(true, false, false), (2000, Still::Repeat));
     }
 
     #[test]
