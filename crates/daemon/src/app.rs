@@ -269,7 +269,7 @@ impl App {
         let mut app = Self {
             window,
             tray,
-            recorder: Recorder::new(&config, &buffer_folder(&config)),
+            recorder: recorder(&config, &path),
             config,
             path,
             read_only,
@@ -580,7 +580,7 @@ impl App {
         }
         if restart {
             self.recorder.stop();
-            self.recorder = Recorder::new(&self.config, &buffer_folder(&self.config));
+            self.recorder = recorder(&self.config, &self.path);
         } else {
             self.recorder.adjust(&self.config);
         }
@@ -653,7 +653,10 @@ fn clip_folder(config: &Config) -> PathBuf {
     videos.map_or_else(|_| std::env::temp_dir(), PathBuf::from).join("Latch")
 }
 
-fn buffer_folder(config: &Config) -> PathBuf {
+/// Prepares a recording. `path` is that of the configuration, and what Latch
+/// learns about this PC goes next to it.
+fn recorder(config: &Config, path: &Path) -> Recorder {
     let folder: &Path = &config.buffer.dir;
-    if folder.as_os_str().is_empty() { clip_folder(config) } else { folder.into() }
+    let buffer = if folder.as_os_str().is_empty() { clip_folder(config) } else { folder.into() };
+    Recorder::new(config, &buffer, path.parent().unwrap_or(path))
 }

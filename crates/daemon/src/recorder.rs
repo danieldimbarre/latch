@@ -2,7 +2,7 @@
 
 use std::{
     collections::VecDeque,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering::Relaxed},
@@ -13,13 +13,13 @@ use std::{
 };
 
 use latch_audio::{BLOCK, Engine, counter};
-use latch_capture::{Duplication, Target};
+use latch_capture::{Duplication, Monitor, Target};
 use latch_core::{
     config::{BufferMode, Config, EncoderPath},
     media::{AudioFormat, Epoch, Packet, TICKS_PER_AUDIO_SAMPLE, TICKS_PER_SECOND, VideoFormat},
     ring::{BlockStore, Frozen, Limits, Ring, Snapshot, SpillJob},
 };
-use latch_encode::{Backend, Encoded, Encoder, Settings};
+use latch_encode::{Backend, Encoded, Encoder, Settings, Sink};
 use windows::{
     Win32::{
         Foundation::{CloseHandle, HANDLE},
@@ -36,6 +36,7 @@ use crate::{
     clip, log,
     saves::{Clip, ClipRequest, Saved, Saves, Span},
     store::DiskStore,
+    trust::Trust,
 };
 
 const MB: u64 = 1 << 20;
@@ -45,11 +46,15 @@ const HEARTBEAT: i64 = TICKS_PER_SECOND / 2;
 /// Longest wait for a change on the screen. Saving a clip and stopping are
 /// noticed only after it.
 const PATIENCE: Duration = Duration::from_millis(100);
+/// While the screen cannot be captured, a frame that is not there any more may
+/// stand for this long. Much longer, and the replay would start again.
+const AWAY: i64 = 2 * TICKS_PER_SECOND;
 /// Time between two looks for a monitor that is missing. A picture that stays
 /// away for longer than this is reported as an error.
 const SEARCH: Duration = Duration::from_secs(5);
 /// Seconds after which the start is over and its memory can be given back.
 const SETTLED: i64 = 10;
+const LOST: &str = "a GPU reiniciou";
 /// What helps when a laptop starts Latch on the wrong GPU.
 const OTHER_GPU: &str = "o Windows abriu o Latch na outra placa de vídeo. Em Configurações, \
     Tela, Elementos gráficos, escolha economia de energia para o Latch";
@@ -159,6 +164,8 @@ pub struct Status {
 pub struct Recorder {
     shared: Arc<Shared>,
     config: Config,
+    /// Where Latch keeps what it knows about this PC.
+    folder: PathBuf,
     stop: Arc<AtomicBool>,
     video: Option<JoinHandle<()>>,
     audio: Option<Engine>,
@@ -166,7 +173,7 @@ pub struct Recorder {
 }
 
 impl Recorder {
-    pub fn new(config: &Config, buffer_folder: &std::path::Path) -> Self {
+    pub fn new(config: &Config, buffer_folder: &Path, folder: &Path) -> Self {
         let store = match config.buffer.mode {
             BufferMode::Ram => None,
             _ => match DiskStore::create(buffer_folder) {
@@ -207,6 +214,7 @@ impl Recorder {
         Self {
             shared,
             config: config.clone(),
+            folder: folder.into(),
             stop: Default::default(),
             video: None,
             audio: None,
@@ -245,7 +253,9 @@ impl Recorder {
             Err(e) => log!("recording without sound: {e}"),
         }
         let (shared, config, stop) = (self.shared.clone(), self.config.clone(), self.stop.clone());
-        self.video = Some(spawn("video", move || VideoThread::run(&shared, &config, &stop)));
+        let folder = self.folder.clone();
+        self.video =
+            Some(spawn("video", move || VideoThread::run(&shared, &config, &folder, &stop)));
     }
 
     /// Takes over settings that do not need a new recording.
@@ -610,12 +620,83 @@ impl Moments {
     }
 }
 
+/// Decides which pictures the encoder reads straight from Windows.
+///
+/// That spares the game the conversion, but such a picture is gone afterwards and
+/// cannot be repeated. So it is only done while new pictures keep coming, and
+/// one of them is converted now and then. Windows also gets each of these
+/// pictures back late. If the GPU needs too long, the next ones would get lost.
+#[derive(Default)]
+struct Direct {
+    /// Pictures in a row that came soon after the one before.
+    flow: u32,
+    /// Grows with every picture that took long, and shrinks with the others.
+    slow: u32,
+    /// Pictures until it is tried again.
+    rest: u32,
+    /// All pictures, and those that were read from Windows.
+    pictures: (u64, u64),
+}
+
+impl Direct {
+    /// A picture later than this after the last one ends the flow.
+    const SOON: i64 = TICKS_PER_SECOND / 10;
+    /// Pictures of a flow before the first direct one, and between two that are
+    /// converted.
+    const FLOW: u32 = 30;
+    /// So many more slow pictures than others are too many.
+    const TOO_SLOW: u32 = 30;
+    /// Five minutes at 60 fps.
+    const REST: u32 = 18_000;
+
+    /// Counts a picture that came `gap` after the one before. Returns whether the
+    /// encoder may read it from Windows.
+    fn next(&mut self, gap: i64) -> bool {
+        self.pictures.0 += 1;
+        self.rest = self.rest.saturating_sub(1);
+        self.flow = if gap < Self::SOON { self.flow + 1 } else { 0 };
+        self.rest == 0 && self.flow > Self::FLOW && !self.flow.is_multiple_of(Self::FLOW)
+    }
+
+    /// Learns that a picture was held for `time`. Returns whether that was one too
+    /// many.
+    fn held(&mut self, time: Duration, frame: Duration) -> bool {
+        self.pictures.1 += 1;
+        self.slow = if time > frame * 3 / 4 { self.slow + 1 } else { self.slow.saturating_sub(1) };
+        let too_slow = self.slow >= Self::TOO_SLOW;
+        if too_slow {
+            (self.slow, self.rest) = (0, Self::REST);
+        }
+        too_slow
+    }
+}
+
+/// What the encoder gets told. The video has the size of the screen or what the
+/// configuration makes of it, or the `size` of the recording so far.
+pub fn settings(config: &Config, monitor: &Monitor, size: Option<(u32, u32)>) -> Settings {
+    let video = &config.video;
+    let (width, height) = size.unwrap_or_else(|| video.clip_size((monitor.width, monitor.height)));
+    Settings {
+        codec: video.codec.into(),
+        width,
+        height,
+        fps: config.capture.fps,
+        ten_bit: video.ten_bit,
+        full_colour: video.full_colour,
+        quantiser: video.quality.quantiser(video.codec),
+    }
+}
+
 struct VideoThread<'a> {
     shared: &'a Shared,
     config: &'a Config,
+    folder: &'a Path,
     stop: &'a AtomicBool,
     ticker: Ticker,
     moments: Moments,
+    direct: Direct,
+    /// Set while the encoder without oneVPL is in use.
+    trust: Option<Trust>,
     /// Fixed for the whole recording. A game that changes the resolution is
     /// scaled, because one clip can only have one size.
     size: Option<(u32, u32)>,
@@ -624,14 +705,23 @@ struct VideoThread<'a> {
 }
 
 impl<'a> VideoThread<'a> {
-    fn run(shared: &'a Shared, config: &'a Config, stop: &'a AtomicBool) {
+    fn run(shared: &'a Shared, config: &'a Config, folder: &'a Path, stop: &'a AtomicBool) {
         let mut task = 0;
         // SAFETY: reverted on the same thread. Without this class a game that
         // uses every core delays frames.
         let class = unsafe { AvSetMmThreadCharacteristicsW(w!("Capture"), &mut task) };
-        let ticker = Ticker::new(shared.epoch, config.capture.fps);
-        let moments = Moments::default();
-        let mut this = Self { shared, config, stop, ticker, moments, size: None, settled: false };
+        let mut this = Self {
+            shared,
+            config,
+            folder,
+            stop,
+            ticker: Ticker::new(shared.epoch, config.capture.fps),
+            moments: Moments::default(),
+            direct: Direct::default(),
+            trust: None,
+            size: None,
+            settled: false,
+        };
         while !stop.load(Relaxed) {
             if let Err(e) = this.record() {
                 shared.fail(Some(e));
@@ -655,39 +745,70 @@ impl<'a> VideoThread<'a> {
     fn record(&mut self) -> Result<(), String> {
         let mut target =
             Target::open(&self.config.capture.monitor).map_err(|e| format!("captura: {e}"))?;
-        let video = &self.config.video;
-        let screen = (target.monitor.width, target.monitor.height);
-        let size = *self.size.get_or_insert_with(|| video.clip_size(screen));
-        let settings = Settings {
-            codec: video.codec.into(),
-            width: size.0,
-            height: size.1,
-            fps: self.config.capture.fps,
-            ten_bit: video.ten_bit,
-            full_colour: video.full_colour,
-            quantiser: video.quality.quantiser(video.codec),
-        };
-        let mut encoder = match video.encoder {
-            EncoderPath::Auto => {
-                latch_encode::open(target.monitor.vendor, &target.device, &settings)
-            }
+        let settings = settings(self.config, &target.monitor, self.size);
+        let size = *self.size.insert((settings.width, settings.height));
+        let mut encoder = match self.config.video.encoder {
+            EncoderPath::Auto => match self.own(&target, &settings) {
+                Some(encoder) => Ok(encoder),
+                None => latch_encode::open(target.monitor.vendor, &target.device, &settings),
+            },
             EncoderPath::Windows => Backend::MediaFoundation.open(&target.device, &settings),
         }
         .map_err(|e| format!("encoder: {e}"))?;
         log!("{} on {}", encoder.describe(), target.monitor.gpu);
         self.shared.video.lock().unwrap().encoder = encoder.describe();
         self.settled = false;
+        self.direct = Direct::default();
+        let result = self.film(&mut target, size, &mut *encoder);
+        if let Some(mut trust) = self.trust.take() {
+            let (all, direct) = self.direct.pictures;
+            log!("{direct} of {all} pictures were read straight from Windows");
+            match &result {
+                Err(e) if *e != LOST => trust.strike(true),
+                Err(_) if target.is_lost() => trust.strike(false),
+                // A monitor that was turned off says nothing about the encoder.
+                _ => trust.keep(),
+            }
+        }
+        result
+    }
 
+    /// The encoder without oneVPL, if it may be used.
+    fn own(&mut self, target: &Target, settings: &Settings) -> Option<Box<dyn Encoder>> {
+        let trust = Trust::earned(self.folder, target, settings, self.stop)?;
+        match Backend::Intel.open(&target.device, settings) {
+            Ok(encoder) => {
+                self.trust = Some(trust);
+                Some(encoder)
+            }
+            Err(e) => {
+                log!("the encoder without oneVPL does not open: {e}");
+                trust.strike(true);
+                None
+            }
+        }
+    }
+
+    fn film(
+        &mut self,
+        target: &mut Target,
+        size: (u32, u32),
+        encoder: &mut dyn Encoder,
+    ) -> Result<(), String> {
         let mut capture = None;
         let mut retry = Instant::now();
         // When the picture was lost, and when to look for the chosen monitor.
         let mut lost = Instant::now();
         let mut search = Instant::now() + SEARCH;
-        let (mut last, mut sent) = (None, i64::MIN);
+        // The surface with the last picture. If that is `gone`, there was a newer
+        // one that only the encoder has seen.
+        let (mut last, mut gone) = (None, false);
+        let mut sent = i64::MIN;
         // The time of the last new picture.
         let mut seen = None;
         let mut seconds = 0;
         let mut trim = Some(self.shared.epoch.ticks(counter()) / TICKS_PER_SECOND + SETTLED);
+        let mut proven = Some(Instant::now() + Duration::from_secs(60));
         while !self.stop.load(Relaxed) {
             let mut now = self.ticker.wait();
             if now / TICKS_PER_SECOND != seconds {
@@ -695,6 +816,12 @@ impl<'a> VideoThread<'a> {
                 if trim.is_some_and(|at| seconds >= at) {
                     trim = None;
                     release_startup_memory();
+                }
+                if proven.is_some_and(|at| Instant::now() >= at) {
+                    proven = None;
+                    if let Some(trust) = &mut self.trust {
+                        trust.keep();
+                    }
                 }
                 self.balance();
             }
@@ -713,7 +840,7 @@ impl<'a> VideoThread<'a> {
                 let cursor = self.config.capture.cursor;
                 let stretch = self.config.video.stretch;
                 match target.refresh().and_then(|()| {
-                    Duplication::new(&target, size, stretch, encoder.surfaces(), cursor)
+                    Duplication::new(target, size, stretch, encoder.surfaces(), cursor)
                 }) {
                     Ok(new) => {
                         if let Some(missing) = new.missing() {
@@ -722,7 +849,7 @@ impl<'a> VideoThread<'a> {
                         capture = Some(new);
                         self.shared.fail(None);
                     }
-                    Err(latch_capture::Error::DeviceLost) => return Err("a GPU reiniciou".into()),
+                    Err(latch_capture::Error::DeviceLost) => return Err(LOST.into()),
                     // A mode change, a UAC prompt or the lock screen. The last
                     // picture is repeated until the desktop is back.
                     Err(e) => {
@@ -739,54 +866,91 @@ impl<'a> VideoThread<'a> {
             let may_skip =
                 self.config.capture.skip_static && self.shared.waiting.load(Relaxed) == 0;
             let patience = if may_skip { PATIENCE } else { Duration::ZERO };
-            let mut new = false;
             // Without a free surface the GPU is far behind. No new picture is
             // taken then, so that it can catch up.
             if let (Some(source), Some(surface)) = (&mut capture, encoder.free_surface()) {
-                let mut pictures = 0;
-                let picture = source.next(patience).and_then(|picture| {
-                    let filled = picture.map(|p| p.convert(surface).map(|()| p.count));
-                    filled.transpose()
-                });
-                match picture {
-                    Ok(Some(shown)) => {
-                        (last, new, pictures) = (Some(surface), true, shown);
+                let picture = source.next(patience);
+                now = self.ticker.catch_up();
+                let taken = match picture {
+                    Ok(Some(picture)) => {
+                        let gap = seen.replace(now).map_or(i64::MAX, |at| now - at);
+                        self.count(gap, picture.count);
+                        let direct = self.direct.next(gap) && may_skip && encoder.reads_desktop();
+                        if let Some(desktop) = picture.plain().filter(|_| direct) {
+                            let started = Instant::now();
+                            self.encode(encoder, |e, sink| e.encode_desktop(desktop, now, sink))?;
+                            drop(picture);
+                            self.held(started.elapsed());
+                            (sent, gone) = (now, true);
+                            continue;
+                        }
+                        picture.convert(surface).map(|()| Some(surface))
+                    }
+                    Ok(None) => Ok(None),
+                    Err(e) => Err(e),
+                };
+                match taken {
+                    Ok(Some(surface)) => {
+                        self.encode(encoder, |e, sink| e.encode(surface, now, sink))?;
+                        (last, sent, gone) = (Some(surface), now, false);
+                        continue;
                     }
                     Ok(None) => {}
-                    Err(latch_capture::Error::DeviceLost) => return Err("a GPU reiniciou".into()),
+                    Err(latch_capture::Error::DeviceLost) => return Err(LOST.into()),
                     Err(_) => (capture, lost) = (None, Instant::now()),
                 }
-                now = self.ticker.catch_up();
-                if new {
-                    let gap = seen.replace(now).map_or(0, |at| self.ticker.frames(now - at) - 1);
-                    let lost = gap.clamp(0, pictures.saturating_sub(1) as i64);
-                    if let Some(moment) = self.moments.judge(lost as u32) {
-                        let offset = self.ticker.ticks(1) * moment as i64 / Moments::COUNT as i64;
-                        self.ticker.offset = offset;
-                        if self.moments.tried.is_empty() {
-                            let ms = offset * 1000 / TICKS_PER_SECOND;
-                            log!(
-                                "Windows kept pictures back; they are now taken {ms} ms into each frame"
-                            );
-                        }
-                    }
-                }
             }
+            // Nothing new. The last picture is encoded again now and then.
             let Some(surface) = last else { continue };
-            if may_skip && !new && now - sent < HEARTBEAT {
+            let due = match (gone, may_skip) {
+                (true, _) if capture.is_none() => AWAY,
+                (_, true) => HEARTBEAT,
+                (true, false) => HEARTBEAT / 10,
+                (false, false) => 0,
+            };
+            if now - sent < due {
+                continue;
+            }
+            if std::mem::take(&mut gone) && capture.is_some() {
+                // A new capture begins with the picture that is on the screen.
+                (capture, retry, lost) = (None, Instant::now(), Instant::now());
+                self.direct.flow = 0;
                 continue;
             }
             sent = now;
-            self.encode(&mut *encoder, Some((surface, now)))?;
+            self.encode(encoder, |e, sink| e.encode(surface, now, sink))?;
         }
-        self.encode(&mut *encoder, None)
+        self.encode(encoder, |e, sink| e.flush(sink))
     }
 
-    /// Encodes a frame, or finishes the stream.
+    /// Counts a picture that came `gap` after the one before, while the screen
+    /// showed `pictures`. Changes the moment at which they are taken if too many
+    /// got lost.
+    fn count(&mut self, gap: i64, pictures: u32) {
+        let missed = if gap == i64::MAX { 0 } else { self.ticker.frames(gap) - 1 };
+        let lost = missed.clamp(0, pictures.saturating_sub(1) as i64);
+        if let Some(moment) = self.moments.judge(lost as u32) {
+            let offset = self.ticker.ticks(1) * moment as i64 / Moments::COUNT as i64;
+            self.ticker.offset = offset;
+            if self.moments.tried.is_empty() {
+                let ms = offset * 1000 / TICKS_PER_SECOND;
+                log!("Windows kept pictures back; they are now taken {ms} ms into each frame");
+            }
+        }
+    }
+
+    /// Notes how long Windows had to wait for a picture.
+    fn held(&mut self, time: Duration) {
+        if self.direct.held(time, Duration::from_secs(1) / self.config.capture.fps) {
+            log!("the GPU is slow, so pictures are copied before they are encoded");
+        }
+    }
+
+    /// Lets the encoder work and stores what comes out of it.
     fn encode(
         &mut self,
         encoder: &mut dyn Encoder,
-        frame: Option<(usize, i64)>,
+        work: impl FnOnce(&mut dyn Encoder, Sink<'_>) -> Result<(), latch_encode::Error>,
     ) -> Result<(), String> {
         let push = |key, dts, composition_offset, data: &[u8]| {
             self.shared.push(Packet { track: 0, key, dts, composition_offset, data });
@@ -801,11 +965,10 @@ impl<'a> VideoThread<'a> {
                 first.push((e.key, e.dts, e.composition_offset, e.data.to_vec()));
             }
         };
-        match frame {
-            Some((surface, at)) => encoder.encode(surface, at, &mut sink),
-            None => encoder.flush(&mut sink),
-        }
-        .map_err(|e| format!("encoder: {e}"))?;
+        work(encoder, &mut sink).map_err(|e| match e {
+            latch_encode::Error::DeviceLost => LOST.into(),
+            e => format!("encoder: {e}"),
+        })?;
         if !self.settled
             && let Some(format) = encoder.format()
         {
@@ -836,6 +999,7 @@ impl<'a> VideoThread<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use latch_core::config::Codec;
     use std::io;
 
     #[test]
@@ -876,6 +1040,34 @@ mod tests {
         })
     }
 
+    /// Shows more if something moves on the screen meanwhile.
+    #[test]
+    #[ignore = "needs a desktop and an Intel Arc of the B series"]
+    fn the_desktop_ends_up_in_a_clip() {
+        let folder = std::env::temp_dir().join(format!("latch-desktop-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut config = Config::default();
+        (config.video.codec, config.video.full_colour) = (Codec::Hevc, true);
+        (config.capture.cursor, config.buffer.mode) = (false, BufferMode::Ram);
+        config.audio.tracks.clear();
+        crate::trust::tests::vouch(&folder, &config);
+        let mut recorder = Recorder::new(&config, &folder, &folder);
+        recorder.start();
+        let keep = std::env::var_os("LATCH_KEEP").map(PathBuf::from);
+        std::thread::sleep(Duration::from_secs(4));
+        let (send, saved) = mpsc::channel();
+        let folder_of_clip = keep.as_ref().unwrap_or(&folder).clone();
+        let request = ClipRequest { seconds: None, folder: folder_of_clip, name: "Test".into() };
+        recorder.save(request, move |clip| send.send(clip).unwrap());
+        let clip = saved.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        let status = recorder.status();
+        recorder.stop();
+        println!("{status:?}\n{} bytes", std::fs::metadata(clip).unwrap().len());
+        assert!(status.encoder.starts_with("Intel driver"), "{}", status.encoder);
+        assert_eq!((status.error, status.full_colour), (None, Some(true)));
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
     /// Judges one window at a moment and returns the next moment, if any.
     fn window(moments: &mut Moments, lost: u32) -> Option<usize> {
         let mut next = None;
@@ -883,6 +1075,37 @@ mod tests {
             next = next.or(moments.judge(u32::from(frame < lost)));
         }
         next
+    }
+
+    /// Pictures that came at once after the one before, and how many of them the
+    /// encoder read from Windows.
+    fn flow(direct: &mut Direct, pictures: u32) -> u32 {
+        (0..pictures).map(|_| direct.next(TICKS_PER_SECOND / 60) as u32).sum()
+    }
+
+    #[test]
+    fn only_a_steady_flow_is_read_from_windows() {
+        let mut direct = Direct::default();
+        assert_eq!(flow(&mut direct, Direct::FLOW), 0);
+        // One of thirty is converted, so that there is always one to repeat.
+        assert_eq!(flow(&mut direct, 300), 290);
+        // A text cursor that blinks, or a page that is scrolled now and then.
+        assert!(!(0..100).any(|_| direct.next(TICKS_PER_SECOND / 2)));
+        assert_eq!(flow(&mut direct, 40), 10);
+        assert!(!direct.next(i64::MAX));
+    }
+
+    #[test]
+    fn a_slow_gpu_gives_the_pictures_back_at_once() {
+        let mut direct = Direct::default();
+        let frame = Duration::from_millis(16);
+        flow(&mut direct, 100);
+        // Now and then a slow one does no harm.
+        assert!(!(0..3000).any(|n| direct.held(frame * if n % 3 == 0 { 2 } else { 1 } / 2, frame)));
+        let needed = (1..).find(|_| direct.held(frame, frame)).unwrap();
+        assert!((Direct::TOO_SLOW - 1..=Direct::TOO_SLOW).contains(&needed));
+        assert_eq!(flow(&mut direct, Direct::REST - 1), 0);
+        assert!(flow(&mut direct, 100) > 90, "it is tried again later");
     }
 
     #[test]
@@ -949,6 +1172,7 @@ mod tests {
             Recorder {
                 shared: shared.clone(),
                 config: Config::default(),
+                folder: PathBuf::new(),
                 stop: Default::default(),
                 video: Some(spawn("video", || ())),
                 audio: None,

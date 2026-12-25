@@ -5,6 +5,9 @@
 //! texture that the encoder reads. This does not touch the 3D queue, which a
 //! game keeps busy, and no frame passes through system memory. Only a visible
 //! cursor is drawn by the 3D queue, and that is a matter of a few pixels.
+//!
+//! An encoder that reads the format of the screen can do without this step, as
+//! long as the picture has the right size and shows no cursor.
 
 mod cursor;
 mod duplication;
@@ -24,7 +27,7 @@ use windows::{
                 D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice,
                 ID3D11Device, ID3D11DeviceContext,
             },
-            Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput},
+            Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIOutput},
             Gdi::{
                 DEVMODEW, DISPLAY_DEVICEW, ENUM_CURRENT_SETTINGS, EnumDisplayDevicesW,
                 EnumDisplaySettingsW,
@@ -32,7 +35,7 @@ use windows::{
         },
         UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext},
     },
-    core::PCWSTR,
+    core::{Interface, PCWSTR},
 };
 
 pub use duplication::{Duplication, Picture};
@@ -104,8 +107,9 @@ pub struct Monitor {
     pub primary: bool,
     /// Name of the GPU the monitor is connected to.
     pub gpu: String,
-    /// PCI vendor of that GPU.
+    /// PCI vendor and device of that GPU.
     pub vendor: u32,
+    pub device: u32,
 }
 
 fn text(utf16: &[u16]) -> String {
@@ -151,6 +155,7 @@ fn find() -> Result<Vec<Found>, Error> {
                         primary: area.left == 0 && area.top == 0,
                         gpu: text(&gpu.Description),
                         vendor: gpu.VendorId,
+                        device: gpu.DeviceId,
                     },
                     adapter: adapter.clone(),
                     output,
@@ -225,6 +230,23 @@ impl Target {
             return Err(Error::NoMonitor);
         };
         Ok(Self { monitor, device, context, output, luid })
+    }
+
+    /// Version of the graphics driver, as Windows shows it.
+    pub fn driver(&self) -> Option<String> {
+        // SAFETY: plain queries.
+        let version = unsafe {
+            let adapter = self.device.cast::<IDXGIDevice>().ok()?.GetAdapter().ok()?;
+            adapter.CheckInterfaceSupport(&IDXGIDevice::IID).ok()?
+        };
+        let [a, b, c, d] = [48, 32, 16, 0].map(|shift| (version >> shift) as u16);
+        Some(format!("{a}.{b}.{c}.{d}"))
+    }
+
+    /// Whether the GPU was reset or removed since [`Target::open`].
+    pub fn is_lost(&self) -> bool {
+        // SAFETY: a plain query.
+        unsafe { self.device.GetDeviceRemovedReason() }.is_err()
     }
 
     /// Looks the monitor up again after a mode change, keeping the device. The

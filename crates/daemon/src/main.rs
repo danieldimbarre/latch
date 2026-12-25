@@ -13,6 +13,7 @@ mod server;
 mod sound;
 mod store;
 mod tray;
+mod trust;
 
 use std::{path::PathBuf, process::ExitCode, sync::mpsc, time::Duration};
 
@@ -77,6 +78,10 @@ fn stay_awake() {
 }
 
 fn main() -> ExitCode {
+    let mut args = std::env::args_os().skip(1).map(|arg| arg.to_string_lossy().into_owned());
+    if args.next().is_some_and(|first| first == trust::OPTION) {
+        return trust::try_encoder(args);
+    }
     let options = options();
     if options.close || options.uninstall {
         installer::close_everything();

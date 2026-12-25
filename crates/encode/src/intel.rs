@@ -11,8 +11,8 @@ use windows::Win32::Graphics::{
 
 use crate::{Encoder, Error, Settings, Sink, input_textures, packager::Packager};
 
-/// Two frames that are being encoded, or one of them and a repeat, and the one
-/// that is being filled.
+/// One that is being encoded, one that is kept for repeats and one that is being
+/// filled.
 const SURFACES: usize = 3;
 /// oneVPL uses the quantiser of the settings for a few frames and coarser ones
 /// for the rest. With this much less every frame looks better, except for the
@@ -148,7 +148,6 @@ impl Encoder for IntelEncoder {
     ) -> Result<(), Error> {
         self.collect(Session::RUNNING - 1, sink)?;
         let key = self.submit(picture, pts)?;
-        self.last = None;
         self.running.push_back(Running { surface: None, key, pts });
         // Windows gets the picture back afterwards.
         self.collect(0, sink)

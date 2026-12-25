@@ -20,6 +20,8 @@ use std::fmt;
 
 pub use check::check;
 use latch_core::media::{VideoCodec, VideoFormat};
+/// Version of [`Backend::Intel`]. What an older one could do says nothing.
+pub use latch_intel::REVISION as INTEL_REVISION;
 pub use packager::GOP_SECONDS;
 use windows::{
     Win32::Graphics::{
@@ -147,7 +149,7 @@ pub trait Encoder {
 
     /// Encodes a BGRA picture of the right size that belongs to Windows, and
     /// waits until the GPU has read it. It needs no surface and no copy, but it
-    /// cannot be repeated.
+    /// cannot be repeated. The surface that was encoded last still can.
     fn encode_desktop(
         &mut self,
         _picture: &ID3D11Texture2D,
@@ -170,8 +172,8 @@ pub trait Encoder {
 /// A way to reach the encoder of a GPU.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
-    /// The driver of Intel without its runtime. Only for HEVC, and only on GPUs
-    /// that it was tested on.
+    /// The driver of Intel without its runtime. Never chosen by itself: see
+    /// [`knows_driver`].
     Intel,
     /// Intel VPL.
     Vpl,
@@ -257,6 +259,12 @@ pub fn backends(vendor: u32) -> &'static [Backend] {
         VENDOR_NVIDIA => &[Backend::Nvenc, Backend::MediaFoundation],
         _ => &[Backend::MediaFoundation],
     }
+}
+
+/// Whether [`Backend::Intel`] was made for this GPU and this codec. Before it is
+/// used, it has to pass [`check`] with the driver of the PC.
+pub fn knows_driver(vendor: u32, device: u32, codec: VideoCodec) -> bool {
+    vendor == VENDOR_INTEL && codec == VideoCodec::Hevc && latch_intel::tested(device)
 }
 
 /// Opens the best encoder for the GPU that owns `device`.
