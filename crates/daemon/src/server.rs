@@ -153,7 +153,8 @@ fn create(security: &Security, first: bool) -> Result<HANDLE> {
 fn serve(mut pipe: File, call: impl Fn(Call)) {
     while let Ok(request) = ipc::receive::<Request>(&mut pipe) {
         let response = match request {
-            Request::Hello { .. } => Response::Hello { protocol: PROTOCOL },
+            Request::Hello { protocol: PROTOCOL } => Response::Hello { protocol: PROTOCOL },
+            Request::Hello { .. } => Response::Error("outra versão do Latch está aberta".into()),
             request => {
                 let (send, receive) = mpsc::sync_channel(1);
                 call((request, send));

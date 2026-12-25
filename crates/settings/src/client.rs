@@ -16,8 +16,11 @@ pub enum Event {
     /// A request without an answer worth showing has succeeded.
     Done,
     Failed(String),
-    /// The daemon does not run, or has just quit.
-    Offline,
+    /// The daemon does not run, or has just quit. With `other`, one of another
+    /// version of Latch runs.
+    Offline {
+        other: bool,
+    },
 }
 
 pub struct Client {
@@ -50,20 +53,24 @@ impl Client {
 }
 
 fn run(inbox: &Receiver<Request>, emit: &dyn Fn(Event) -> bool) {
-    let mut known_offline = false;
+    let mut told = None;
     loop {
-        let Ok(mut pipe) = connect() else {
-            if !known_offline && !emit(Event::Offline) {
-                return;
-            }
-            known_offline = true;
-            // Requests for a daemon that is gone are dropped.
-            match inbox.recv_timeout(Duration::from_secs(1)) {
-                Err(RecvTimeoutError::Disconnected) => return,
-                _ => continue,
+        let mut pipe = match connect() {
+            Ok(pipe) => pipe,
+            Err(e) => {
+                let other = e.kind() == io::ErrorKind::Unsupported;
+                if told != Some(other) && !emit(Event::Offline { other }) {
+                    return;
+                }
+                told = Some(other);
+                // Requests for a daemon that is gone are dropped.
+                match inbox.recv_timeout(Duration::from_secs(1)) {
+                    Err(RecvTimeoutError::Disconnected) => return,
+                    _ => continue,
+                }
             }
         };
-        known_offline = false;
+        told = None;
         let mut next = Some(Request::GetState);
         loop {
             let request = match next.take() {
@@ -96,8 +103,8 @@ fn run(inbox: &Receiver<Request>, emit: &dyn Fn(Event) -> bool) {
 fn connect() -> io::Result<File> {
     let mut pipe = OpenOptions::new().read(true).write(true).open(ipc::pipe_name())?;
     match ask(&mut pipe, &Request::Hello { protocol: PROTOCOL })? {
-        Response::Error(e) => Err(io::Error::other(e)),
-        _ => Ok(pipe),
+        Response::Hello { protocol: PROTOCOL } => Ok(pipe),
+        _ => Err(io::ErrorKind::Unsupported.into()),
     }
 }
 

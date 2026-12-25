@@ -48,7 +48,10 @@ pub enum Folder {
 
 pub enum Link {
     Connecting,
-    Offline,
+    /// With `other`, a daemon of another version of Latch runs.
+    Offline {
+        other: bool,
+    },
     Online(Box<State>),
 }
 
@@ -147,10 +150,10 @@ impl App {
                     // Shows what is really in use again.
                     self.client.send(Request::GetState);
                 }
-                Event::Offline => {
+                Event::Offline { other } => {
                     self.applying = false;
                     self.waiting = false;
-                    self.link = Link::Offline;
+                    self.link = Link::Offline { other };
                 }
             }
         }
@@ -343,11 +346,15 @@ impl App {
     }
 
     fn offline(&mut self, ui: &mut Ui) {
-        if matches!(self.link, Link::Connecting) {
-            return;
-        }
+        let Link::Offline { other } = self.link else { return };
         column(ui, |ui| {
             ui.add_space(BAR + 36.0);
+            if other {
+                headline(ui, &[("Outra versão do Latch ", false), ("está aberta", true)]);
+                ui.add_space(8.0);
+                note(ui, DIM, "Saia dela pelo ícone perto do relógio e abra o Latch de novo.");
+                return;
+            }
             headline(ui, &[("Nada está ", false), ("sendo gravado", true)]);
             ui.add_space(8.0);
             note(
