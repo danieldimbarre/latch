@@ -66,9 +66,9 @@ Every way to an encoder implements the trait `Encoder` in `crates/encode/src/lib
 | NVENC | `nvenc.rs` | NVIDIA |
 | Media Foundation | `mf.rs` | Every card whose driver registers an encoder in Windows |
 
-The function `backends` lists the ways for each vendor, the best one first, and `open` uses the first that works. The option "Acesso à placa" (access to the card) can choose the one of Windows.
+The function `backends` lists the ways for each vendor, the best one first, and `open` uses the first that works. The driver of Intel is not in that list. The recorder and the PC test try it first, see below. The option "Acesso à placa" (access to the card) can choose the one of Windows.
 
-No driver has to accept every option. So each way asks first and goes down a ladder of simpler options. An encoder that cannot do ten bits or full colour gets the usual format.
+No driver has to accept every option. So each way asks first, and all but the driver of Intel go down a ladder of simpler options. That one does all that is wanted or leaves it to oneVPL. An encoder that cannot do ten bits or full colour gets the usual format.
 
 Key frames, decode times and headers are the same for all and live in `packager.rs`. A new way needs an `Encoder` and a place in `backends`.
 
@@ -83,7 +83,7 @@ Intel does not document these calls, and a new driver may change them. So oneVPL
 - A short film came out right. A process of its own encodes it, decodes it with oneVPL and compares every block with the original, in detail and in its mean colour. This happens once for each version of the driver and each kind of video, and takes about two seconds.
 - Fewer than three times something went wrong. A crash counts too, if it comes in the first minute of a recording, in the first minute after the encoder has read a picture of Windows, or while the encoder closes. A session that ends does not count, although Windows ends the program without a word.
 
-`intel.txt`, next to the configuration, keeps the results. While it records, Latch also compares the size of every frame with the one that the driver tells. It asks for 256 of them together, and for the rest at the end.
+`intel.txt`, next to the configuration, keeps the results. While it records, Latch also compares the size of nearly every frame with the one that the driver tells. It asks for 256 of them together, and for the rest at the end.
 
 ### Pictures that need no conversion
 
@@ -95,9 +95,9 @@ If the card takes too long too often, the next 18,000 pictures are converted, wh
 
 ## The PC test
 
-`latch-bench` records moving pictures with grain, with every codec and every way. They start in the memory of the graphics card, like the pictures of Windows, and take the same way as in a recording:
+`latch-bench` records moving pictures with grain, with every codec and every way. HEVC on an Arc B goes through the driver of Intel if its film comes out right, and only otherwise through oneVPL. What `intel.txt` says does not count here. The pictures start in the memory of the graphics card, like those of Windows, and take the same way as in a recording:
 
-1. As fast as possible, to see how much is left.
+1. As fast as possible, with every picture converted, to see how much is left.
 2. At the speed of a recording, to count the processor time per frame and the size of the file.
 3. Next to an artificial game that uses the whole graphics card, in turns with and without a recording. This gives the loss in a game.
 
