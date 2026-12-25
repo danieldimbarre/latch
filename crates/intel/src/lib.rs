@@ -1,9 +1,9 @@
 //! HEVC on Intel GPUs without oneVPL.
 //!
 //! oneVPL hands each frame to threads of its own, which then make two calls to
-//! the video driver. Here the thread that has the frame makes the same calls.
-//! That takes half the processor time. And a picture can be read where it is, so
-//! that of a game needs no copy.
+//! the video driver. Here the thread that has the frame makes the same calls, so
+//! no other one has to wake up. And a picture can be read where it is, so that of
+//! a game needs no copy.
 //!
 //! Intel does not document these calls, and a new driver may change them. So
 //! [`tested`] names the GPUs that they were tried on, and [`Session::new`]

@@ -80,20 +80,22 @@ Intel does not document these calls, and a new driver may change them. So oneVPL
 
 - The card belongs to the Arc B series. Others were not tested.
 - The driver expects structures of the known sizes.
-- A short film came out right. A process of its own encodes it, decodes it with oneVPL and compares every block with the original. This happens once for each version of the driver and each kind of video, and takes about two seconds.
-- Fewer than three recordings went wrong. One that ends without a word, because the program crashed, counts too.
+- A short film came out right. A process of its own encodes it, decodes it with oneVPL and compares every block with the original, in detail and in its mean colour. This happens once for each version of the driver and each kind of video, and takes about two seconds.
+- Fewer than three times something went wrong. A crash counts too, if it comes in the first minute of a recording, in the first minute after the encoder has read a picture of Windows, or while the encoder closes. A session that ends does not count, although Windows ends the program without a word.
 
-`intel.txt`, next to the configuration, keeps the results. While it records, Latch also compares the size of every frame with the one that the driver tells.
+`intel.txt`, next to the configuration, keeps the results. While it records, Latch also compares the size of every frame with the one that the driver tells. It asks for 256 of them together, and for the rest at the end.
 
 ### Pictures that need no conversion
 
 In full colour with 8 bits this encoder takes BGRA, which is what the screen has. If the picture also has the size of the clip, a height that is a multiple of 8 and no mouse cursor, the encoder reads it from the texture of Windows, and nothing is converted or copied. The picture goes back when the frame is finished, after 6 to 8 ms.
 
-It is gone then, and a still screen needs the last picture again. So this is only done while new pictures keep coming, and one in thirty is converted. If the card takes too long too often, all pictures are converted for five minutes.
+It is gone then, and a still screen needs the last picture again. So this is only done while new pictures keep coming, and one in thirty is converted. If the last one was not, Latch opens a new capture, because that begins with the picture on the screen. Windows hands over a black one before it, which Latch leaves out.
+
+If the card takes too long too often, the next 18,000 pictures are converted, which is five minutes at 60 fps. All of them are converted while a clip waits for its end, and if the recording repeats equal pictures.
 
 ## The PC test
 
-`latch-bench` records moving pictures with grain, with every codec and every way. They start in the memory of the graphics card, like the pictures of Windows, and go through conversion and encoder:
+`latch-bench` records moving pictures with grain, with every codec and every way. They start in the memory of the graphics card, like the pictures of Windows, and take the same way as in a recording:
 
 1. As fast as possible, to see how much is left.
 2. At the speed of a recording, to count the processor time per frame and the size of the file.
