@@ -46,14 +46,13 @@ fn best(report: &Report, fps: u32) -> Option<&Trial> {
     trials.into_iter().min_by_key(|t| (t.path != EncoderPath::Auto, t.codec as u8))
 }
 
-/// The configuration that suits this PC. What is a matter of taste stays as it
-/// is: length, quality, monitor, sound and shortcuts.
-pub fn advise(report: &Report, config: &Config) -> Config {
-    let mut new = config.clone();
+/// The configuration that suits this PC, if any encoder keeps up. What is a
+/// matter of taste stays as it is: length, quality, monitor, sound and shortcuts.
+pub fn advise(report: &Report, config: &Config) -> Option<Config> {
     let slower = [120, 90, 60, 30].into_iter().filter(|fps| *fps < config.capture.fps);
     let mut every = std::iter::once(config.capture.fps).chain(slower);
-    let found = every.find_map(|fps| best(report, fps).map(|trial| (fps, trial)));
-    let Some((fps, trial)) = found else { return new };
+    let (fps, trial) = every.find_map(|fps| best(report, fps).map(|trial| (fps, trial)))?;
+    let mut new = config.clone();
     new.capture.fps = fps;
     new.video.codec = trial.codec;
     new.video.encoder = trial.path;
@@ -80,7 +79,7 @@ pub fn advise(report: &Report, config: &Config) -> Config {
     if new.buffer.mode == BufferMode::Hybrid {
         new.buffer.keep_free_mb = (report.ram_mb / 5 / 1024 * 1024).clamp(2048, 8192) as u32;
     }
-    new
+    Some(new)
 }
 
 /// A setting that the advice wants to change.
@@ -146,7 +145,7 @@ mod tests {
             trial(Codec::Av1, Auto, 300.0, 1.0, 0.011),
         ]);
         let config = Config::default();
-        let new = advise(&report, &config);
+        let new = advise(&report, &config).unwrap();
         assert_eq!((new.video.codec, new.video.encoder), (Codec::Av1, Auto));
         assert_eq!(changes(&config, &new), []);
     }
@@ -157,7 +156,7 @@ mod tests {
             trial(Codec::Av1, Auto, 300.0, 1.0, 0.02),
             trial(Codec::Hevc, Auto, 500.0, 1.0, 0.01),
         ]);
-        assert_eq!(advise(&report, &Config::default()).video.codec, Codec::Hevc);
+        assert_eq!(advise(&report, &Config::default()).unwrap().video.codec, Codec::Hevc);
     }
 
     #[test]
@@ -166,14 +165,14 @@ mod tests {
             trial(Codec::Av1, Auto, 300.0, 0.7, 0.0),
             trial(Codec::Hevc, Auto, 500.0, 1.0, 0.01),
         ]);
-        assert_eq!(advise(&report, &Config::default()).video.codec, Codec::Hevc);
+        assert_eq!(advise(&report, &Config::default()).unwrap().video.codec, Codec::Hevc);
     }
 
     #[test]
     fn a_slow_encoder_records_fewer_frames() {
         let mut trials = vec![trial(Codec::H264, Windows, 70.0, 0.9, 0.01)];
         trials.push(Trial { codec: Codec::Av1, path: Auto, result: Err("no".into()) });
-        let new = advise(&report(trials), &Config::default());
+        let new = advise(&report(trials), &Config::default()).unwrap();
         assert_eq!((new.capture.fps, new.video.codec), (30, Codec::H264));
         assert_eq!(new.video.encoder, Windows);
     }
@@ -185,8 +184,9 @@ mod tests {
             trial(Codec::Hevc, Auto, 300.0, 1.0, 0.03),
             trial(Codec::H264, Auto, 300.0, 1.0, 0.01),
         ];
-        let advised =
-            |trials: &[Trial]| advise(&report(trials.to_vec()), &Config::default()).video.codec;
+        let advised = |trials: &[Trial]| {
+            advise(&report(trials.to_vec()), &Config::default()).unwrap().video.codec
+        };
         assert_eq!(advised(&trials), Codec::H264);
         for trial in &mut trials[..2] {
             trial.result.as_mut().unwrap().ten_bit = true;
@@ -205,8 +205,9 @@ mod tests {
             trial(Codec::Av1, Auto, 300.0, 1.0, 0.01),
             trial(Codec::Hevc, Auto, 300.0, 1.0, 0.03),
         ];
-        let advised =
-            |trials: &[Trial]| advise(&report(trials.to_vec()), &Config::default()).video.codec;
+        let advised = |trials: &[Trial]| {
+            advise(&report(trials.to_vec()), &Config::default()).unwrap().video.codec
+        };
         trials[0].result.as_mut().unwrap().game = None;
         assert_eq!(advised(&trials), Codec::Hevc);
         trials[1].result.as_mut().unwrap().game = None;
@@ -214,9 +215,12 @@ mod tests {
     }
 
     #[test]
-    fn nothing_that_works_changes_nothing() {
-        let new = advise(&report(Vec::new()), &Config::default());
-        assert_eq!(new, Config::default());
+    fn there_is_no_advice_if_nothing_keeps_up() {
+        let slow = trial(Codec::Av1, Auto, 50.0, 1.0, 0.01);
+        let missing = Trial { result: Err("no".into()), ..slow.clone() };
+        for trials in [vec![], vec![missing.clone()], vec![missing, slow]] {
+            assert_eq!(advise(&report(trials), &Config::default()), None);
+        }
     }
 
     #[test]
@@ -227,7 +231,7 @@ mod tests {
             let mut trial = trial(Codec::Av1, Auto, 300.0, 1.0, 0.01);
             trial.result.as_mut().unwrap().mbps = mbps;
             let report = Report { ram_mb: 32 * 1024, ..report(vec![trial]) };
-            advise(&report, &config).buffer.mode
+            advise(&report, &config).unwrap().buffer.mode
         };
         assert_eq!((mode(15.0), mode(40.0)), (BufferMode::Ram, BufferMode::Hybrid));
     }
@@ -240,7 +244,7 @@ mod tests {
         let buffer = |ram_gb: u64, free_mb| {
             let disk = Some(Disk { write: 900.0, free_mb });
             let report = Report { ram_mb: ram_gb * 1024, disk, ..report(vec![trial.clone()]) };
-            let new = advise(&report, &Config::default()).buffer;
+            let new = advise(&report, &Config::default()).unwrap().buffer;
             (new.mode, new.max_mb)
         };
         assert_eq!(buffer(64, 200_000), (BufferMode::Ram, 6144));
@@ -254,7 +258,7 @@ mod tests {
             config.buffer.seconds = seconds;
             let trials = vec![trial(Codec::Av1, Auto, 300.0, 1.0, 0.01)];
             let report = Report { ram_mb: ram_gb * 1024, disk, ..report(trials) };
-            let new = advise(&report, &config).buffer;
+            let new = advise(&report, &config).unwrap().buffer;
             (new.mode, new.ram_mb, new.max_mb)
         };
         let ssd = Some(Disk { write: 900.0, free_mb: 200_000 });

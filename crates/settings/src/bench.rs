@@ -192,13 +192,14 @@ fn running(ui: &mut Ui, bench: &Bench) -> bool {
 }
 
 fn finished(app: &mut App, ui: &mut Ui, state: &State, report: &Report) -> bool {
-    let new = advise(report, &shown(&app.draft));
-    if report.trials.iter().all(|t| t.result.is_err()) {
-        headline(ui, &[("Nenhum codec ", false), ("funcionou nesta placa", true)]);
+    let Some(new) = advise(report, &shown(&app.draft)) else {
+        let works = report.trials.iter().any(|t| t.result.is_ok());
+        let end = if works { "deu conta nesta placa" } else { "funcionou nesta placa" };
+        headline(ui, &[("Nenhum codec ", false), (end, true)]);
         ui.add_space(20.0);
         table(ui, &report.trials, None);
         return buttons(app, ui, state, None);
-    }
+    };
     let differs = changes(&app.draft, &new);
     if differs.is_empty() {
         headline(ui, &[("Este PC já usa ", false), ("a melhor configuração", true)]);
