@@ -235,9 +235,9 @@ impl Worker {
         let armed = SetWaitableTimer(timer, &first, PERIOD_MS, None, None, false).is_ok();
         let mut scanned: Option<Instant> = None;
         while !stop.load(Relaxed) {
-            self.wake();
+            let now = self.wake();
             self.read();
-            self.encode(live);
+            self.encode(live, now);
             // Looking for a program takes several milliseconds. Here they come out
             // of the time until the next read.
             if scanned.is_none_or(|t| t.elapsed() >= SCAN) {
@@ -259,8 +259,8 @@ impl Worker {
     }
 
     /// Starts again in the present if the computer slept. Usually the recording has
-    /// stopped before.
-    fn wake(&mut self) {
+    /// stopped before. Returns the time.
+    fn wake(&mut self) -> i64 {
         let now = self.epoch.sample(counter());
         if now - self.next * BLOCK as i64 > SLEPT {
             self.next = now.div_euclid(BLOCK as i64);
@@ -268,6 +268,7 @@ impl Worker {
                 track.timeline = Timeline::new(self.next * BLOCK as i64);
             }
         }
+        now
     }
 
     /// Opens missing streams and follows applications and default devices.
@@ -335,11 +336,13 @@ impl Worker {
         }
     }
 
-    fn encode(&mut self, live: &[Live]) {
+    /// Encodes what is complete at the time `now` of `wake`. The clock is not read
+    /// again, because the computer can also sleep between the two.
+    fn encode(&mut self, live: &[Live], now: i64) {
         for (track, live) in self.tracks.iter_mut().zip(live) {
             track.config.gain = f32::from_bits(live.gain.load(Relaxed));
         }
-        let ready = self.epoch.sample(counter()) - MARGIN;
+        let ready = now - MARGIN;
         while (self.next + 1) * BLOCK as i64 <= ready {
             // The sum has to be complete before the mix track is encoded.
             self.mix.fill([0.0; 2]);
@@ -477,12 +480,15 @@ mod tests {
         let epoch = Epoch(counter());
         let mut worker = Worker::new(&[track], 160, epoch, std::env::temp_dir(), sink).unwrap();
         let live = [Live { peak: AtomicU32::new(0), gain: AtomicU32::new(1f32.to_bits()) }];
-        // Eight hours, in units of 100 ns.
-        worker.epoch.0 -= 8 * 3600 * 10_000_000;
+        // Units of 100 ns.
+        let night = 8 * 3600 * 10_000_000;
+        worker.epoch.0 -= night;
         worker.wake();
         std::thread::sleep(Duration::from_millis(200));
-        worker.wake();
-        worker.encode(&live);
+        let now = worker.wake();
+        // The next one begins while the sound is read.
+        worker.epoch.0 -= night;
+        worker.encode(&live, now);
         let times = times.lock().unwrap();
         assert!((1..20).contains(&times.len()), "{} packets", times.len());
         let hours = times[0] / latch_core::media::TICKS_PER_SECOND / 3600;
