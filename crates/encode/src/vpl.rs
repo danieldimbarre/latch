@@ -215,7 +215,8 @@ impl VplEncoder {
         // Reordering holds a mini GOP, the queue holds `ASYNC_DEPTH`, one is
         // being filled, one is kept for repeats and one is spare.
         let count = 4 + ASYNC_DEPTH as usize + 3;
-        *self.textures = input_textures(device, settings, count, true)?;
+        *self.textures =
+            input_textures(device, settings.intel_surface(), settings.input_format(), count, true)?;
         Ok(())
     }
 

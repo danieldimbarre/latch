@@ -340,7 +340,13 @@ impl NvencEncoder {
             }
         }
         // One is being filled and one is kept for repeats.
-        self.textures = input_textures(&self.device, settings, outputs + 2, false)?;
+        self.textures = input_textures(
+            &self.device,
+            (settings.width, settings.height),
+            settings.input_format(),
+            outputs + 2,
+            false,
+        )?;
         for index in 0..self.textures.len() {
             let mut resource = RegisterResource {
                 width: settings.width,

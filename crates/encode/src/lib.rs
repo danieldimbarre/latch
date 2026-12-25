@@ -47,6 +47,13 @@ pub struct Settings {
 }
 
 impl Settings {
+    /// Size of the surfaces for Intel GPUs. In full colour their driver takes
+    /// the height of the surface for that of the reference frames, which end at
+    /// a multiple of eight. The upper rows got wrong colours in other heights.
+    fn intel_surface(&self) -> (u32, u32) {
+        (self.width, self.height.next_multiple_of(8))
+    }
+
     /// What the input textures look like.
     pub fn input_format(&self) -> DXGI_FORMAT {
         match (self.ten_bit, self.full_colour) {
@@ -250,18 +257,19 @@ pub fn open(
 /// Textures that the capture side renders into and the encoder reads.
 fn input_textures(
     device: &ID3D11Device,
-    settings: &Settings,
+    (width, height): (u32, u32),
+    format: DXGI_FORMAT,
     count: usize,
     video_encoder: bool,
 ) -> Result<Vec<ID3D11Texture2D>, Error> {
     let bind =
         D3D11_BIND_RENDER_TARGET.0 | if video_encoder { D3D11_BIND_VIDEO_ENCODER.0 } else { 0 };
     let desc = D3D11_TEXTURE2D_DESC {
-        Width: settings.width,
-        Height: settings.height,
+        Width: width,
+        Height: height,
         MipLevels: 1,
         ArraySize: 1,
-        Format: settings.input_format(),
+        Format: format,
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
         Usage: D3D11_USAGE_DEFAULT,
         BindFlags: bind as u32,

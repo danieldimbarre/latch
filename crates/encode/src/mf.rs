@@ -232,8 +232,9 @@ impl MfEncoder {
         }
 
         // Some drivers want the flag for encoders, others do not know it.
-        let textures = input_textures(device, settings, SURFACES, true)
-            .or_else(|_| input_textures(device, settings, SURFACES, false))?;
+        let (size, format) = ((settings.width, settings.height), settings.input_format());
+        let textures = input_textures(device, size, format, SURFACES, true)
+            .or_else(|_| input_textures(device, size, format, SURFACES, false))?;
         let info = transform.GetOutputStreamInfo(0)?;
         let provides =
             MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0;
