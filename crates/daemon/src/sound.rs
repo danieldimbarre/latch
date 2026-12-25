@@ -1,8 +1,15 @@
 //! Short sounds for success and failure, generated in code.
 
+use std::{cell::Cell, thread::JoinHandle};
+
 use crate::log;
 
 const RATE: u32 = 24_000;
+
+thread_local! {
+    /// The thread of the last sound. All of them are started by the main thread.
+    static LAST: Cell<Option<JoinHandle<()>>> = const { Cell::new(None) };
+}
 
 /// Two soft tones, one after the other.
 fn tones(pitches: [f32; 2]) -> Vec<i16> {
@@ -17,13 +24,19 @@ fn tones(pitches: [f32; 2]) -> Vec<i16> {
     (0..part * 2).map(sample).collect()
 }
 
-/// Rises for success and falls for failure. Returns before the sound starts.
+/// Rises for success and falls for failure. Returns before the sound starts. It
+/// waits for the one before, because a failure during a success sounds like one.
 pub fn play(success: bool) {
     let pitches = if success { [660.0, 880.0] } else { [440.0, 330.0] };
+    let before = LAST.take();
     let thread = std::thread::Builder::new().name("sound".into()).stack_size(256 << 10);
-    let _ = thread.spawn(move || {
+    let started = thread.spawn(move || {
+        if let Some(before) = before {
+            let _ = before.join();
+        }
         if let Err(e) = latch_audio::play(&tones(pitches), RATE) {
             log!("sound: {e}");
         }
     });
+    LAST.set(started.ok());
 }
