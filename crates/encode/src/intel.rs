@@ -5,15 +5,14 @@ use std::collections::VecDeque;
 use latch_core::media::{VideoCodec, VideoFormat};
 use latch_intel::{Config, Session};
 use windows::Win32::Graphics::{
-    Direct3D11::{ID3D11Device, ID3D11Texture2D},
+    Direct3D11::{ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D},
     Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
 };
 
 use crate::{Encoder, Error, Settings, Sink, input_textures, packager::Packager};
 
-/// One that is being encoded, one that is kept for repeats and one that is being
-/// filled.
-const SURFACES: usize = 3;
+/// Two that are being encoded, the last one, and one that is being filled.
+const SURFACES: usize = Session::RUNNING + 2;
 /// oneVPL uses the quantiser of the settings for a few frames and coarser ones
 /// for the rest. With this much less every frame looks better, except for the
 /// worst ones of a very fast scene.
@@ -23,9 +22,14 @@ const QUICK: u16 = 28;
 
 pub struct IntelEncoder {
     session: Session,
+    context: ID3D11DeviceContext,
     textures: Vec<ID3D11Texture2D>,
+    /// The last picture and its time, if the GPU does not encode it yet.
+    waiting: Option<(usize, i64)>,
     running: VecDeque<Running>,
     last: Option<usize>,
+    /// Whether the picture before belonged to Windows.
+    direct: bool,
     packager: Packager,
     summary: String,
     reads_desktop: bool,
@@ -76,9 +80,13 @@ impl IntelEncoder {
         let video_encoder = format != DXGI_FORMAT_B8G8R8A8_UNORM;
         Ok(Self {
             session,
+            // SAFETY: a plain query.
+            context: unsafe { device.GetImmediateContext()? },
             textures: input_textures(device, size, format, SURFACES, video_encoder)?,
+            waiting: None,
             running: VecDeque::new(),
             last: None,
+            direct: false,
             packager: Packager::new(settings).in_order(),
             summary: format!(
                 "Intel driver, {:?}{}{} {}x{} at {} fps, quantiser {}, 0 B-frames",
@@ -110,10 +118,27 @@ impl IntelEncoder {
         Ok(())
     }
 
-    fn submit(&mut self, picture: &ID3D11Texture2D, pts: i64) -> Result<bool, Error> {
+    /// Lets the GPU encode a picture, which is in a surface or belongs to Windows.
+    fn submit(
+        &mut self,
+        picture: &ID3D11Texture2D,
+        surface: Option<usize>,
+        pts: i64,
+        sink: Sink<'_>,
+    ) -> Result<(), Error> {
+        self.collect(Session::RUNNING - 1, sink)?;
         let key = self.packager.submit(pts);
         self.session.submit(picture, key)?;
-        Ok(key)
+        self.running.push_back(Running { surface, key, pts });
+        Ok(())
+    }
+
+    /// The same for the picture that waits. Returns whether there was one.
+    fn start(&mut self, sink: Sink<'_>) -> Result<bool, Error> {
+        let Some((surface, pts)) = self.waiting.take() else { return Ok(false) };
+        let picture = self.textures[surface].clone();
+        self.submit(&picture, Some(surface), pts, sink)?;
+        Ok(true)
     }
 }
 
@@ -128,11 +153,19 @@ impl Encoder for IntelEncoder {
     }
 
     fn encode(&mut self, surface: usize, pts: i64, sink: Sink<'_>) -> Result<(), Error> {
-        self.collect(Session::RUNNING - 1, sink)?;
-        let picture = self.textures[surface].clone();
-        let key = self.submit(&picture, pts)?;
-        self.last = Some(surface);
-        self.running.push_back(Running { surface: Some(surface), key, pts });
+        // The GPU is about to convert this picture. Meanwhile it can encode the
+        // one before. That lets it rest earlier than one after the other.
+        let mut started = self.start(sink)?;
+        (self.waiting, self.last) = (Some((surface, pts)), Some(surface));
+        // The next picture may belong to Windows, which should not wait for two.
+        if std::mem::take(&mut self.direct) {
+            started = self.start(sink)?;
+        }
+        if !started {
+            // The conversion does not begin by itself.
+            // SAFETY: a plain call.
+            unsafe { self.context.Flush() };
+        }
         Ok(())
     }
 
@@ -146,14 +179,15 @@ impl Encoder for IntelEncoder {
         pts: i64,
         sink: Sink<'_>,
     ) -> Result<(), Error> {
-        self.collect(Session::RUNNING - 1, sink)?;
-        let key = self.submit(picture, pts)?;
-        self.running.push_back(Running { surface: None, key, pts });
+        self.start(sink)?;
+        self.submit(picture, None, pts, sink)?;
+        self.direct = true;
         // Windows gets the picture back afterwards.
         self.collect(0, sink)
     }
 
     fn flush(&mut self, sink: Sink<'_>) -> Result<(), Error> {
+        self.start(sink)?;
         self.collect(0, sink)
     }
 

@@ -125,7 +125,8 @@ fn encode(
         let skipped = if n < SECOND_KEY { 0 } else { GOP_SECONDS as i64 * TICKS_PER_SECOND };
         let pts = n as i64 * TICKS_PER_SECOND / settings.fps as i64 + skipped;
         let sink = &mut |e: crate::Encoded<'_>| samples.extend_from_slice(e.data);
-        if encoder.reads_desktop() && n % 2 == 1 {
+        // Surfaces come alone, in a row, and in turn with pictures of Windows.
+        if encoder.reads_desktop() && matches!(n % 8, 3 | 4 | 6) {
             encoder.encode_desktop(&texture, pts, sink)?;
         } else {
             encoder.encode(surface, pts, sink)?;
