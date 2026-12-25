@@ -18,6 +18,16 @@ impl Bits<'_> {
         }
         Some(value)
     }
+
+    /// An Exp-Golomb number: a one between as many zeros and other bits.
+    fn golomb(&mut self) -> Option<u32> {
+        let mut zeros = 0;
+        while self.take(1)? == 0 {
+            zeros += 1;
+        }
+        let rest = self.take(zeros)?;
+        1u32.checked_shl(zeros as u32)?.checked_add(rest)?.checked_sub(1)
+    }
 }
 
 /// Splits off the first OBU: its type, its size with header, and its payload.
@@ -145,23 +155,54 @@ pub fn parameter_sets(codec: VideoCodec, unit: &[u8]) -> Vec<u8> {
     out
 }
 
+/// A NAL unit without the bytes that keep start codes out of it.
+fn unescape(nal: &[u8]) -> Vec<u8> {
+    let (mut out, mut zeros) = (Vec::with_capacity(nal.len()), 0);
+    for byte in nal {
+        if zeros >= 2 && *byte == 3 {
+            zeros = 0;
+            continue;
+        }
+        zeros = if *byte == 0 { zeros + 1 } else { 0 };
+        out.push(*byte);
+    }
+    out
+}
+
 /// The `hvcC` box body.
-pub fn hevc_config(sets: &[u8], ten_bit: bool) -> Option<Vec<u8>> {
+pub fn hevc_config(sets: &[u8]) -> Option<Vec<u8>> {
     let of = |kind: u8| nal_units(sets).filter(move |n| n[0] >> 1 & 63 == kind);
-    // The profile, tier and level follow the first three bytes of the SPS.
-    // They may contain emulation prevention bytes.
-    let mut clean = Vec::new();
-    for byte in of(33).next()?.iter().take(24) {
-        if !(*byte == 3 && clean.ends_with(&[0, 0])) {
-            clean.push(*byte);
+    let sps = unescape(of(33).next()?);
+    let (more_layers, nested) = (sps.get(2)? >> 1 & 7, sps[2] & 1);
+    // Profile, tier and level.
+    let profile = sps.get(3..15)?;
+    let mut bits = Bits { data: &sps, at: 15 * 8 };
+    if more_layers > 0 {
+        // Two bits for each of eight layers: has a profile, has a level.
+        let has = bits.take(16)?;
+        for layer in 0..more_layers {
+            let has = has >> (14 - 2 * layer);
+            bits.at += (has >> 1 & 1) as usize * 88 + (has & 1) as usize * 8;
         }
     }
-    let depth = if ten_bit { 2 } else { 0 };
+    let _id = bits.golomb()?;
+    let chroma = bits.golomb()?;
+    if chroma == 3 {
+        let _separate_planes = bits.take(1)?;
+    }
+    let _size = (bits.golomb()?, bits.golomb()?);
+    if bits.take(1)? == 1 {
+        let _cropped = (bits.golomb()?, bits.golomb()?, bits.golomb()?, bits.golomb()?);
+    }
+    let depths = (bits.golomb()?, bits.golomb()?);
+
     let mut out = vec![1];
-    out.extend_from_slice(clean.get(3..15)?);
-    // No spatial segmentation limit, unknown parallelism, 4:2:0, four-byte
-    // lengths, one temporal layer.
-    out.extend_from_slice(&[0xf0, 0, 0xfc, 0xfd, 0xf8 | depth, 0xf8 | depth, 0, 0, 0x0f, 3]);
+    out.extend_from_slice(profile);
+    // No spatial segmentation limit, unknown parallelism and frame rate, lengths
+    // of four bytes, three kinds of parameter sets.
+    out.extend_from_slice(&[0xf0, 0, 0xfc, 0xfc | chroma as u8]);
+    out.extend_from_slice(&[0xf8 | depths.0 as u8, 0xf8 | depths.1 as u8, 0, 0]);
+    out.extend_from_slice(&[(more_layers + 1) << 3 | nested << 2 | 3, 3]);
     for kind in [32, 33, 34] {
         let nals: Vec<_> = of(kind).collect();
         out.push(0x80 | kind);
@@ -215,6 +256,60 @@ mod tests {
     fn truncated_obus_do_not_panic() {
         for unit in [&[][..], &[0x0a], &[0x0a, 0x80], &[0x0a, 200, 1], &[0x0a, 0xff, 0xff]] {
             assert_eq!(av1_sequence_header(unit), None);
+        }
+    }
+
+    #[test]
+    fn numbers_of_any_length_are_read() {
+        let read = |data: &[u8]| Bits { data, at: 0 }.golomb();
+        assert_eq!(read(&[0b1000_0000]), Some(0));
+        assert_eq!(read(&[0b0110_0000]), Some(2));
+        assert_eq!(read(&[0b0001_1110]), Some(14));
+        assert_eq!(read(&[0, 0, 0, 1, 255, 255, 255, 254]), Some(u32::MAX - 1));
+        for broken in [&[][..], &[0], &[0b0000_1000], &[0, 0, 0, 0, 255, 255, 255, 255, 255]] {
+            assert_eq!(read(broken), None);
+        }
+    }
+
+    #[test]
+    fn only_the_added_bytes_are_removed() {
+        assert_eq!(unescape(&[0, 0, 3, 1, 3, 0, 0, 3, 3, 0, 3]), [0, 0, 1, 3, 0, 0, 3, 0, 3]);
+        assert_eq!(unescape(&[0, 0, 3, 0, 0, 3, 0]), [0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn hevc_repeats_the_colour_of_the_stream() {
+        // The start of real ones: ten bits, full colour, and both.
+        let streams: [(&[u8], [u8; 3]); 3] = [
+            (
+                &[
+                    0x42, 1, 1, 0x22, 0x20, 0, 0, 3, 0, 0x90, 0, 0, 3, 0, 0, 3, 0, 0x7b, 0xa0, 3,
+                    0xc0, 0x80, 0x10, 0xe4, 0xdb, 0x11, 0xe4, 0x91, 0xbe,
+                ],
+                [0xfd, 0xfa, 0xfa],
+            ),
+            (
+                &[
+                    0x42, 1, 1, 0x24, 8, 0, 0, 3, 0, 0x9e, 8, 0, 0, 3, 0, 0, 0x7b, 0x90, 0, 0x78,
+                    0x10, 2, 0x1c, 0xb6, 0x23, 0xc9, 0x23, 0x7c,
+                ],
+                [0xff, 0xf8, 0xf8],
+            ),
+            (
+                &[
+                    0x42, 1, 1, 0x24, 8, 0, 0, 3, 0, 0x9c, 8, 0, 0, 3, 0, 0, 0x96, 0x90, 0, 0x78,
+                    0x10, 2, 0x1c, 0x9b, 0x62, 0x3c, 0x92, 0x37,
+                ],
+                [0xff, 0xfa, 0xfa],
+            ),
+        ];
+        for (sps, colour) in streams {
+            let unit = [&[0, 0, 0, 1], sps].concat();
+            let config = hevc_config(&unit).unwrap();
+            assert_eq!(config[1], sps[3]);
+            assert_eq!(config[16..19], colour);
+            assert_eq!(config[21], 0x0f);
+            assert_eq!(hevc_config(&unit[..20]), None);
         }
     }
 

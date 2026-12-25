@@ -429,9 +429,7 @@ fn sample_entry(kind: &Kind<'_>) -> Option<Vec<u8>> {
                 VideoCodec::Av1 => {
                     (b"av01", b"av1C", bitstream::av1_config(&v.headers, v.ten_bit)?)
                 }
-                VideoCodec::Hevc => {
-                    (b"hvc1", b"hvcC", bitstream::hevc_config(&v.headers, v.ten_bit)?)
-                }
+                VideoCodec::Hevc => (b"hvc1", b"hvcC", bitstream::hevc_config(&v.headers)?),
                 VideoCodec::H264 => (b"avc1", b"avcC", bitstream::h264_config(&v.headers)?),
             };
             b.nest(entry, |b| {
