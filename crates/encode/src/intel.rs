@@ -188,7 +188,8 @@ impl Encoder for IntelEncoder {
 
     fn flush(&mut self, sink: Sink<'_>) -> Result<(), Error> {
         self.start(sink)?;
-        self.collect(0, sink)
+        self.collect(0, sink)?;
+        Ok(self.session.finish()?)
     }
 
     fn format(&self) -> Option<&VideoFormat> {

@@ -319,9 +319,15 @@ impl Session {
         Ok(true)
     }
 
+    /// Compares the sizes of the last frames too. This ends a stream after all of
+    /// them were collected.
+    pub fn finish(&mut self) -> Result<(), Error> {
+        if self.sizes.is_empty() { Ok(()) } else { self.compare_sizes() }
+    }
+
     /// Asks the driver for the sizes of the finished frames and compares them
-    /// with those that were found. Returns how many it told.
-    fn compare_sizes(&mut self) -> Result<usize, Error> {
+    /// with those that were found.
+    fn compare_sizes(&mut self) -> Result<(), Error> {
         // SAFETY: a question that does not change the stream.
         let told = unsafe { self.driver.finished(SIZES + Self::RUNNING) };
         let told = told.map_err(|e| self.reason(e))?;
@@ -338,8 +344,13 @@ impl Session {
                 None => {}
             }
         }
+        // One may have been told the last time, before it was collected.
+        if same + 1 < self.sizes.len() {
+            let detail = format!("it told the sizes of {same} of {} frames", self.sizes.len());
+            return Err(Error::Unknown(detail));
+        }
         self.sizes.clear();
-        Ok(same)
+        Ok(())
     }
 
     /// Whether an error only means that the GPU is gone.
@@ -480,11 +491,12 @@ mod tests {
         }
         while session.collect(true, &mut take).unwrap() {}
         assert_eq!(session.sizes.len(), FRAMES - SIZES);
-        let same = session.compare_sizes().unwrap();
-        println!("{same} sizes agree, from {least} to {most} bytes");
-        // The driver may have told one of them the first time.
-        assert!(same >= FRAMES - SIZES - 1);
+        session.finish().unwrap();
+        println!("the sizes agree, from {least} to {most} bytes");
         assert!(least < 200 && most > 100_000);
+        // Nothing is left to be told, so frames that nobody collected are missed.
+        session.sizes = vec![1; 3];
+        assert!(matches!(session.finish(), Err(Error::Unknown(_))));
     }
 
     #[test]
