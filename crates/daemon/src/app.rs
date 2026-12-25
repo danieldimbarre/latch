@@ -23,7 +23,11 @@ use windows::{
             Com::CoTaskMemFree,
             LibraryLoader::GetModuleHandleW,
             Power::{POWERBROADCAST_SETTING, RegisterPowerSettingNotification},
-            RemoteDesktop::{NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification},
+            RemoteDesktop::{
+                NOTIFY_FOR_THIS_SESSION, WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK, WTSFreeMemory,
+                WTSINFOEXW, WTSQuerySessionInformationW, WTSRegisterSessionNotification,
+                WTSSessionInfoEx,
+            },
             Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy},
             SystemServices::GUID_CONSOLE_DISPLAY_STATE,
             Threading::GetCurrentThreadId,
@@ -38,7 +42,7 @@ use windows::{
             WindowsAndMessaging::*,
         },
     },
-    core::{HSTRING, PCWSTR, Result, w},
+    core::{HSTRING, PCWSTR, PWSTR, Result, w},
 };
 
 use crate::{
@@ -199,6 +203,31 @@ pub fn create_window() -> Result<HWND> {
     }
 }
 
+/// Whether the computer is locked. Windows reports only changes, and it can lock
+/// before Latch starts.
+fn is_locked() -> bool {
+    let (mut data, mut size) = (PWSTR::null(), 0);
+    // SAFETY: Windows allocates the structure, and it is freed after its use.
+    unsafe {
+        let asked = WTSQuerySessionInformationW(
+            None,
+            WTS_CURRENT_SESSION,
+            WTSSessionInfoEx,
+            &mut data,
+            &mut size,
+        );
+        if asked.is_err() || data.is_null() {
+            return false;
+        }
+        let info = data.0.cast::<WTSINFOEXW>();
+        let locked = size as usize >= size_of::<WTSINFOEXW>()
+            && (*info).Level == 1
+            && (*info).Data.WTSInfoExLevel1.SessionFlags == WTS_SESSIONSTATE_LOCK as i32;
+        WTSFreeMemory(data.0.cast());
+        locked
+    }
+}
+
 pub struct App {
     window: HWND,
     tray: Tray,
@@ -247,7 +276,7 @@ impl App {
             calls,
             saves: mpsc::channel(),
             paused: false,
-            locked: false,
+            locked: is_locked(),
             display_off: false,
             suspended: false,
             game: None,
