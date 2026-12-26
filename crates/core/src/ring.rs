@@ -294,11 +294,15 @@ impl Ring {
     /// dropped, because a clip can only start at one.
     pub fn push(&mut self, packet: Packet<'_>) {
         debug_assert!(packet.data.len() < 1 << LEN_BITS && packet.track < 32);
-        let gap = packet.dts - self.last_dts > GAP;
-        if packet.track == 0 && packet.key {
-            if gap {
-                self.clear();
+        let key = packet.track == 0 && packet.key;
+        if packet.dts - self.last_dts > GAP {
+            // Until a key frame comes, the old replay can still be saved.
+            if !key {
+                return;
             }
+            self.clear();
+        }
+        if key {
             // A clip that is about to be frozen can end before this key frame,
             // but not before the last one.
             self.evict(self.gops.back().map_or(packet.dts, |g| g.start));
@@ -308,9 +312,6 @@ impl Ring {
                 // Two seconds of 60 fps video and three audio tracks.
                 entries: Vec::with_capacity(self.gops.back().map_or(420, |g| g.entries.len() + 8)),
             }));
-        }
-        if packet.track != 0 && gap {
-            return;
         }
         let head = self.head();
         let Some(gop) = self.gops.back_mut() else { return };
@@ -947,6 +948,24 @@ mod tests {
         let snapshot = ring.snapshot(ring.last_video_dts(), 600).unwrap();
         assert_eq!(snapshot.start, back * FRAME);
         check(&snapshot, None, 900);
+    }
+
+    /// Not every driver gives the key frame that it is asked for.
+    #[test]
+    fn a_clip_does_not_jump_over_a_standstill() {
+        let mut ring = Ring::new(limits(600), 0, false);
+        feed(&mut ring, None, 0..200, 900);
+        let clip = |ring: &Ring| {
+            let snapshot = ring.snapshot(ring.last_video_dts(), 600).unwrap();
+            check(&snapshot, None, 900);
+            (snapshot.start / FRAME, ring.last_video_dts() / FRAME)
+        };
+        // Two days later, and 70 frames before the next key frame.
+        let back = 100_000 * 120 + 50;
+        feed(&mut ring, None, back..back + 70, 900);
+        assert_eq!(clip(&ring), (0, 199));
+        feed(&mut ring, None, back + 70..back + 300, 900);
+        assert_eq!(clip(&ring), (back + 70, back + 299));
     }
 
     #[test]
