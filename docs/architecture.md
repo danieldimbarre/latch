@@ -41,7 +41,7 @@ Long clips are saved one after the other. Requests for the same game, folder and
 
 ## Time
 
-Picture and sound use the same clock, the performance counter of Windows. A picture gets the frame in which it came, even if it is found a little later. Every packet of sound says when it was recorded. Gaps become silence, and the difference between the clock of the sound card and that of the computer is corrected little by little.
+Picture and sound use the same clock, the performance counter of Windows. A picture that comes while Latch waits for it gets the frame in which it came, even if it is found a little later. One that is already there gets the frame in which Latch looks. Every packet of sound says when it was recorded. Gaps become silence, and the difference between the clock of the sound card and that of the computer is corrected little by little.
 
 There is a key frame every two seconds of time. Counting frames would not work: a still screen gives only two per second, and a clip can only start at a key frame.
 
