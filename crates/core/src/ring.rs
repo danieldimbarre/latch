@@ -263,6 +263,7 @@ pub struct Ring {
     spilling: VecDeque<u64>,
     spilled_bytes: u64,
     last_dts: i64,
+    clears: u32,
 }
 
 impl Ring {
@@ -283,6 +284,7 @@ impl Ring {
             spilling: VecDeque::new(),
             spilled_bytes: 0,
             last_dts: 0,
+            clears: 0,
         }
     }
 
@@ -433,6 +435,7 @@ impl Ring {
 
     /// Forgets everything, for example when another encoder takes over.
     pub fn clear(&mut self) {
+        self.clears += 1;
         self.first_block += self.blocks.len() as u64 + 1;
         self.fill = 0;
         self.blocks.clear();
@@ -454,6 +457,11 @@ impl Ring {
             disk_bytes: self.blocks.len() as u64 * BLOCK_SIZE as u64 - ram,
             spilled_bytes: self.spilled_bytes,
         }
+    }
+
+    /// How often everything was forgotten.
+    pub fn clears(&self) -> u32 {
+        self.clears
     }
 
     /// Decode time of the newest video packet.
@@ -501,11 +509,6 @@ pub struct Frozen {
 }
 
 impl Frozen {
-    /// Decode time of the first picture.
-    pub fn start(&self) -> i64 {
-        self.gops[self.lead].start
-    }
-
     /// Lists the samples. The recording can go on meanwhile.
     pub fn index(self) -> Option<Snapshot> {
         let Self { end, lead, gops, first_block, mut blocks, tail } = self;

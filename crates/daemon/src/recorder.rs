@@ -17,7 +17,7 @@ use latch_capture::{Duplication, Monitor, Target};
 use latch_core::{
     config::{BufferMode, Config, EncoderPath},
     media::{AudioFormat, Epoch, Packet, TICKS_PER_AUDIO_SAMPLE, TICKS_PER_SECOND, VideoFormat},
-    ring::{BlockStore, Frozen, GAP, Limits, Ring, Snapshot, SpillJob},
+    ring::{BlockStore, Frozen, Limits, Ring, Snapshot, SpillJob},
 };
 use latch_encode::{Backend, Direct, Encoded, Encoder, Settings, Sink};
 use windows::{
@@ -364,24 +364,21 @@ fn hold(
         let ring = shared.ring.lock().unwrap();
         let end = end.unwrap_or(i64::MAX).min(ring.last_video_dts());
         let frozen = ring.freeze(end, seconds.unwrap_or(ring.limits().seconds));
-        (video.format.clone(), frozen, end)
+        ((video.format.clone(), frozen, end), ring.clears())
     };
-    let Some(end) = end else { return freeze() };
+    let (before, clears) = freeze();
+    let Some(end) = end else { return before };
     let started = Instant::now();
-    let last = || shared.ring.lock().unwrap().last_video_dts();
-    // After a standstill the next key frame clears the replay, and that can happen
-    // during the wait, which is shorter than a second. Then the clip is what there
-    // was before.
-    let before = (end - last() > GAP - TICKS_PER_SECOND).then(freeze);
-    let complete = || last() >= end && shared.heard(end);
+    let complete = || shared.ring.lock().unwrap().last_video_dts() >= end && shared.heard(end);
     shared.waiting.fetch_add(1, Relaxed);
     while !complete() && started.elapsed() < Duration::from_millis(700) {
         std::thread::sleep(Duration::from_millis(15));
     }
     shared.waiting.fetch_sub(1, Relaxed);
-    let clip = freeze();
-    let cleared = clip.1.as_ref().is_none_or(|clip| clip.start() > end);
-    before.filter(|_| cleared).unwrap_or(clip)
+    // Another encoder and the first picture after a standstill clear the replay. If
+    // that happens during the wait, the clip is what there was before.
+    let (clip, now) = freeze();
+    if now != clears && before.1.is_some() { before } else { clip }
 }
 
 /// Takes a snapshot of what belongs to the clip. After that the recording can
@@ -1156,17 +1153,20 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_replay_never_mixes_the_headers_of_two_encoders() {
-        let shared = shared(mpsc::channel().0, Limits { seconds: 60, max_bytes: 64 * MB });
-        let format = |headers: &[u8]| VideoFormat {
+    fn format(headers: &[u8]) -> VideoFormat {
+        VideoFormat {
             codec: latch_core::media::VideoCodec::Hevc,
             width: 1920,
             height: 1080,
             ten_bit: false,
             full_colour: false,
             headers: headers.to_vec(),
-        };
+        }
+    }
+
+    #[test]
+    fn a_replay_never_mixes_the_headers_of_two_encoders() {
+        let shared = shared(mpsc::channel().0, Limits { seconds: 60, max_bytes: 64 * MB });
         let push = |second: i64| {
             let dts = second * TICKS_PER_SECOND;
             let packet = Packet { track: 0, key: true, dts, composition_offset: 0, data: &[0; 64] };
@@ -1246,34 +1246,61 @@ mod tests {
         assert!(start.elapsed() < Duration::from_millis(500));
     }
 
-    /// The key press comes while a GPU that was reset takes up the recording again.
+    /// Something clears the replay while a clip waits for its end.
     #[test]
-    fn a_clip_has_what_there_was_before_a_standstill() {
-        let frame = TICKS_PER_SECOND / 60;
-        let save = |back: &[i64], end: i64| {
+    fn a_clip_has_what_there_was_before_the_replay_was_cleared() {
+        const FRAME: i64 = TICKS_PER_SECOND / 60;
+        const LAST: i64 = 119 * FRAME;
+        const SECOND: i64 = TICKS_PER_SECOND;
+
+        fn picture(shared: &Shared, key: bool, dts: i64) {
+            shared.push(Packet { track: 0, key, dts, composition_offset: 0, data: &[0; 64] });
+        }
+
+        /// The headers, start, end and size of a clip after some pictures. The key
+        /// is pressed at `end`, and `then` happens shortly after it.
+        fn save(
+            pictures: i64,
+            end: i64,
+            then: impl FnOnce(&Shared) + Send + 'static,
+        ) -> (Vec<u8>, i64, i64, usize) {
             let shared = shared(mpsc::channel().0, Limits { seconds: 60, max_bytes: 64 * MB });
             shared.sound.store(i64::MAX, Relaxed);
-            let push = |shared: &Shared, key, dts| {
-                let data = &[0; 64];
-                shared.push(Packet { track: 0, key, dts, composition_offset: 0, data });
-            };
-            (0..120).for_each(|n| push(&shared, n == 0, n * frame));
-            let (late, back) = (shared.clone(), back.to_vec());
+            shared.adopt(&format(b"first"));
+            (0..pictures).for_each(|n| picture(&shared, n == 0, n * FRAME));
+            let late = shared.clone();
             let late = spawn("video", move || {
                 std::thread::sleep(Duration::from_millis(40));
-                back.into_iter().for_each(|dts| push(&late, true, dts));
+                then(&late);
             });
-            let (_, frozen, at) = hold(&shared, None, Some(end));
+            let (video, frozen, at) = hold(&shared, None, Some(end));
             late.join().unwrap();
             let clip = frozen.unwrap().index().unwrap();
-            (at, clip.start, clip.samples.last().unwrap().dts, clip.samples.len())
+            assert_eq!(clip.samples.last().unwrap().dts, at);
+            (video.unwrap().headers, clip.start, at, clip.samples.len())
+        }
+
+        let old = (b"first".to_vec(), 0, LAST, 120);
+        let standstill = |s: &Shared| picture(s, true, LAST + 6 * SECOND);
+        assert_eq!(save(120, LAST + 6 * SECOND - 1, standstill), old);
+        // The first new picture was taken just before the key press.
+        assert_eq!(save(120, LAST + 6 * SECOND, standstill), old);
+        let other_encoder = |s: &Shared| {
+            s.adopt(&format(b"second"));
+            picture(s, true, LAST + SECOND);
         };
-        let last = 119 * frame;
-        let later = |tenths: i64| last + tenths * TICKS_PER_SECOND / 10;
-        assert_eq!(save(&[later(52)], later(50)), (last, 0, last, 120));
-        // The encoder only held the pictures of a still screen back.
-        let end = later(49);
-        assert_eq!(save(&[later(25), end], end), (end, 0, end, 122));
+        assert_eq!(save(120, LAST + SECOND, other_encoder), old);
+        // An encoder that holds the pictures of a still screen back clears nothing.
+        let end = LAST + 4 * SECOND;
+        let held_back = move |s: &Shared| {
+            picture(s, true, end - 2 * SECOND);
+            picture(s, true, end);
+        };
+        assert_eq!(save(120, end, held_back), (b"first".to_vec(), 0, end, 122));
+        // The recording has just begun, so there is nothing from before.
+        let start = 10 * SECOND;
+        let first = move |s: &Shared| picture(s, true, start);
+        assert_eq!(save(0, start, first), (b"first".to_vec(), start, start, 1));
     }
 
     /// A busy disk, on which writes are slow unless they are in a hurry.
