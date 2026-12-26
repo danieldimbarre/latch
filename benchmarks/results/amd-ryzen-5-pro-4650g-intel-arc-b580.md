@@ -180,6 +180,9 @@ It is the memory of the card that both share. The more a game waits for it, the 
 | First picture of a new Desktop Duplication, still screen | Black in 30 of 30 tries on each of two monitors. The real one came 25 and 29 ms later, 36 ms at most |
 | Opening the conversion of the video engine again | 10 ms and 36 Mc, and the driver never closes 6 events |
 | Sleeping until the screen changes, skipping equal frames | 31 % fewer cycles on the desktop, no change in games |
+| Game with half as many pictures as the recording, each with the time at which it was found. Real timers, game and mouse made up | While the mouse moves a hidden cursor, up to 10 % of the steps in the clip are uneven. With the mouse at rest up to 3 % |
+| The same, each with the time at which it came | 0.2 %, with and without the mouse |
+| Game with 59.94 fps recorded at 60 in the same test, every move of a hidden cursor ends the wait | 0.5 % of the pictures lost. None if Latch looks again four times per frame |
 | A normal sleep of 20 ms | Can take 31 ms |
 | Asking for the picture in steps of 1 or 4 ms, or at graphics priority 7 | Same loss |
 | Lower graphics priority, -2 and -7 | Same fps in the game, same captured frames |
@@ -271,12 +274,12 @@ PC test at Maximum in full colour, HEVC with "Auto":
 
 | | 0.1.6 | After it |
 |---|---|---|
-| Highest speed | 588 fps | 587 fps |
-| Processor time per frame | 1.35 ms | 0.82 ms |
-| Bitrate | 18.9 Mbps | 19.7 Mbps |
+| Highest speed | 588 fps | 574 fps |
+| Processor time per frame | 1.35 ms | 0.61 ms |
+| Bitrate | 18.9 Mbps | 19.3 Mbps |
 | Game loses | 1.8 % | 0.8 % |
 
-Mean of two runs each. The encoder needs up to a second to reach its full clock. Runs that ended before that showed about 200 fps for both.
+Mean of two and of four runs. The encoder needs up to a second to reach its full clock. Runs that ended before that showed about 200 fps for both.
 
 **What gives how much**, next to the game that waits for memory (1.82 ms per draw alone):
 
