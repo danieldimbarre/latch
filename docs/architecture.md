@@ -41,7 +41,7 @@ Long clips are saved one after the other. Requests for the same game, folder and
 
 ## Time
 
-Picture and sound use the same clock, the performance counter of Windows. Every packet of sound says when it was recorded. Gaps become silence, and the difference between the clock of the sound card and that of the computer is corrected little by little.
+Picture and sound use the same clock, the performance counter of Windows. A picture gets the frame in which it came, even if it is found a little later. Every packet of sound says when it was recorded. Gaps become silence, and the difference between the clock of the sound card and that of the computer is corrected little by little.
 
 There is a key frame every two seconds of time. Counting frames would not work: a still screen gives only two per second, and a clip can only start at a key frame.
 
@@ -95,7 +95,7 @@ If the card takes too long too often, the next 18,000 pictures are converted, wh
 
 ## The PC test
 
-`latch-bench` records moving pictures with grain, with every codec and every way. HEVC on an Arc B goes through the driver of Intel if its film comes out right, and only otherwise through oneVPL. What `intel.txt` says does not count here. The pictures start in the memory of the graphics card, like those of Windows, and take the same way as in a recording:
+`latch-bench` records moving pictures with grain, with every codec and every way. HEVC on an Arc B goes through the driver of Intel if its film comes out right and nothing fails, and otherwise through oneVPL. What `intel.txt` says does not count here. The pictures start in the memory of the graphics card, like those of Windows, and take the same way as in a recording:
 
 1. As fast as possible, with every picture converted, to see how much is left.
 2. At the speed of a recording, to count the processor time per frame and the size of the file.

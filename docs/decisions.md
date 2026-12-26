@@ -22,6 +22,7 @@ A test has to look at the card too, next to a game that waits for memory and nex
 - **The encoder reads the frame of Windows itself where nothing has to be converted.** That works on an Arc B in full colour with 8 bits, at the size of the screen and without a mouse cursor. It moves the fewest bytes of all ways, so a game loses about half as much. In exchange Windows gets the frame back later, so it stops when the card is too slow.
 - **The capture moves to another moment when Windows holds pictures back.** With a full card this avoids most of the lost frames and costs the game nothing.
 - **Latch sleeps until the screen changes and skips equal frames.** This saves a third of the cycles on the desktop and nothing in a game.
+- **A picture counts from the moment at which it came.** While the mouse moves a cursor that nobody can see, Windows wakes Latch all the time, so it looks for the next picture only four times per frame. If the moment counted at which it was found, a game with fewer pictures than the recording would stutter in the clip.
 - **Size and colour in one step of the video engine.** The 3D queue stays free.
 - **The mouse cursor is a small drawing.** The video engine can add it as a second picture, but then the driver of Intel does the whole step with the shader cores, and the slowest frames of a game take an eighth longer. The drawing hardly changes them.
 - **To record only games, Latch looks at the active window every three seconds.** One look takes next to no time, and it also finds a window that grows or moves to the recorded monitor. The event for another active window misses both.
@@ -157,6 +158,7 @@ Nothing here is measured. The choices follow the documentation of NVIDIA.
 ## Not tested yet
 
 - The driver of Intel without oneVPL on other cards, and its encoders for AV1 and H.264.
+- A game with about as many pictures per second as the recording, while the mouse moves a cursor that can be seen. In a model some pictures get lost.
 - Speed, loss in a game and quality with NVIDIA and AMD. `latch-bench` shows the first two in about half a minute.
 - Preset P3 and the quantisers of NVENC.
 - AMF, the direct path of AMD. These cards use the one of Windows.
