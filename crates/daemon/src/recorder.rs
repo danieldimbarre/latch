@@ -811,6 +811,9 @@ impl<'a> VideoThread<'a> {
                     proven = None;
                     if let Some(trust) = &mut self.trust {
                         trust.keep();
+                        // What got lost behind a slow disk says nothing about the
+                        // moment at which pictures are taken.
+                        seen = None;
                     }
                 }
                 self.balance();
