@@ -274,12 +274,12 @@ PC test at Maximum in full colour, HEVC with "Auto":
 
 | | 0.1.6 | After it |
 |---|---|---|
-| Highest speed | 588 fps | 574 fps |
-| Processor time per frame | 1.35 ms | 0.61 ms |
+| Highest speed | 588 fps | 567 fps |
+| Processor time per frame | 1.35 ms | 0.63 ms |
 | Bitrate | 18.9 Mbps | 19.3 Mbps |
-| Game loses | 1.8 % | 0.8 % |
+| Game loses | 1.8 % | 0.7 % |
 
-Mean of two and of four runs. The encoder needs up to a second to reach its full clock. Runs that ended before that showed about 200 fps for both.
+Mean of two and of seven runs. The encoder needs up to a second to reach its full clock. Runs that ended before that showed about 200 fps for both.
 
 **What gives how much**, next to the game that waits for memory (1.82 ms per draw alone):
 
