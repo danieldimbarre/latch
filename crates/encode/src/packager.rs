@@ -98,9 +98,13 @@ impl Packager {
         if key && self.codec != VideoCodec::Av1 {
             // Some drivers drop frames and report no error. A decode time that
             // stays in the queue makes those of all later packets too early.
-            // Frames older than the previous key frame will not come any more.
+            // Frames older than the previous key frame will not come any more,
+            // and after a standstill none from before it.
+            let first = self.decode_times.front();
+            let stood = first.is_some_and(|first| pts - first > GAP);
+            let done = if stood { pts - 1 } else { self.last_key };
             let before = self.held.len();
-            self.held.retain(|at| *at > self.last_key);
+            self.held.retain(|at| *at > done);
             let dropped = (before - self.held.len()).min(self.decode_times.len().saturating_sub(1));
             self.decode_times.drain(..dropped);
             self.last_key = pts;
@@ -175,22 +179,28 @@ mod tests {
     /// The computer slept, or the program was stopped for a while.
     #[test]
     fn after_a_standstill_the_times_begin_again() {
-        let mut packager = Packager::new(&SETTINGS);
         let frame = TICKS_PER_SECOND / 60;
         let hours = 8 * 3600 * TICKS_PER_SECOND;
         let shown = |n: i64| n * frame + if n < 30 { 0 } else { hours };
-        let mut seen = Vec::new();
-        for n in 0..60 {
-            assert_eq!(packager.submit(shown(n)), n % 30 == 0);
-            // Three frames are on their way all the time.
-            if n >= 3 {
-                packager.deliver(&[], n % 30 == 3, shown(n - 3), &mut |e| {
-                    seen.push((e.dts, e.composition_offset as i64));
-                });
+        // Without a frame that the driver drops, and with one.
+        for dropped in [None, Some(10)] {
+            let mut packager = Packager::new(&SETTINGS);
+            let mut seen = Vec::new();
+            for n in 0..60 {
+                assert_eq!(packager.submit(shown(n)), n % 30 == 0);
+                // Three frames are on their way all the time.
+                if n >= 3 && dropped != Some(n - 3) {
+                    packager.deliver(&[], n % 30 == 3, shown(n - 3), &mut |e| {
+                        seen.push((n - 3, e.dts, e.composition_offset as i64));
+                    });
+                }
             }
+            // One decode time too many is left until the standstill.
+            let late = |n| REORDER + dropped.is_some_and(|at| at < n && n < 30) as i64;
+            let right = (0..57).filter(|n| dropped != Some(*n));
+            let right = right.map(|n| (n, shown(n) - late(n) * frame, late(n) * frame));
+            assert!(seen.into_iter().eq(right), "{dropped:?}");
         }
-        let right = (0..57).map(|n| (shown(n) - REORDER * frame, REORDER * frame));
-        assert!(seen.into_iter().eq(right));
     }
 
     /// A driver without B-frames that drops one frame.
