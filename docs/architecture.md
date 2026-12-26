@@ -45,6 +45,8 @@ Picture and sound use the same clock, the performance counter of Windows. A pict
 
 There is a key frame every two seconds of time. Counting frames would not work: a still screen gives only two per second, and a clip can only start at a key frame.
 
+If nothing was recorded for more than five seconds, for example because the computer slept, the replay starts again with the next key frame. So no clip jumps over missing time. Until then the old replay can still be saved.
+
 ## Sound
 
 One thread reads all sources every 20 ms. Windows can record the sound of one program, or everything except one program. That keeps Discord out of the desktop track when it has a track of its own.
