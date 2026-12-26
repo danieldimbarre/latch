@@ -9,7 +9,7 @@
 | Monitor | 2560×1440 at 60 Hz, 1920×1080 in the later tests |
 | Drive of the clips and the buffer | WD Green 240 GB, SATA SSD |
 | Second drive | Kingston NV3 1 TB, NVMe SSD |
-| Latch | 0.1.0 to 0.1.6 and the version after it, December 2026 |
+| Latch | 0.1.0 to 0.1.7, December 2026 |
 
 These numbers are true for this computer only. "Mc/s" means million processor cycles per second, for all threads of the program together. VMAF compares a clip with the original, 100 is the best. Speeds and cycles change from one run to the next, so compare only numbers of the same table.
 
@@ -229,7 +229,7 @@ BGRA used fewer cycles in each of the seven pairs, 28.6 % on average. The files 
 
 All tests at 1920×1080 and 60 fps in full colour with 8 bits, unless a table says otherwise. "Mc" means million processor cycles per frame, for all threads of the program. The times are those that the engines of the card work for a frame. A game is an artificial one, drawn next to the recording and without it in turns. One kind waits for the memory of the card most of the time, the other calculates.
 
-**0.1.6 against the version after it.** "Converted" is the way for a picture that has to be scaled or shows the mouse cursor. "Direct" is the way of a game at the size of the screen. Power is what the whole card takes on top of its 40 W, or of the game.
+**0.1.6 against 0.1.7.** "Converted" is the way for a picture that has to be scaled or shows the mouse cursor. "Direct" is the way of a game at the size of the screen. Power is what the whole card takes on top of its 40 W, or of the game.
 
 | 1920×1080 | 0.1.6 | Converted | Direct |
 |---|---|---|---|
@@ -246,7 +246,7 @@ All tests at 1920×1080 and 60 fps in full colour with 8 bits, unless a table sa
 | Its slowest 1 % | −0.11 % | −0.15 % | −0.06 % |
 | Power on top of it (184 W) | 1.0 W | 0.9 W | 0.8 W |
 
-| 1100×1080 stretched to 1920×1080 | 0.1.6 | After it |
+| 1100×1080 stretched to 1920×1080 | 0.1.6 | 0.1.7 |
 |---|---|---|
 | Processor | 5.85 Mc | 4.18 Mc |
 | Encoder and conversion | 6.31 + 2.60 ms | 6.27 + 2.60 ms |
@@ -258,7 +258,7 @@ All tests at 1920×1080 and 60 fps in full colour with 8 bits, unless a table sa
 | Game that calculates loses | 0.00 % | −0.01 % |
 | Its slowest 1 % | −0.04 % | 0.02 % |
 
-| 1920×1080 | Economy, 0.1.6 | Converted | Direct | 4:2:0 at Maximum, 0.1.6 | After it |
+| 1920×1080 | Economy, 0.1.6 | Converted | Direct | 4:2:0 at Maximum, 0.1.6 | 0.1.7 |
 |---|---|---|---|---|---|
 | Processor | 6.22 Mc | 4.41 Mc | 2.87 Mc | 5.60 Mc | 3.99 Mc |
 | Encoder and conversion | 6.26 + 2.58 ms | 4.67 + 2.58 ms | 4.74 + 0.09 ms | 5.54 + 2.60 ms | 5.54 + 2.60 ms |
@@ -268,11 +268,11 @@ All tests at 1920×1080 and 60 fps in full colour with 8 bits, unless a table sa
 | Its slowest 1 % | 1.92 % | 1.72 % | 0.37 % | 0.79 % | 0.83 % |
 
 - Six to eight pairs of runs with a game and three or four without one. Less than 0.1 % is noise.
-- The bitrate of this drawn scene is low, 6.8 Mbps. With the grain of the PC test it is 18.1 Mbps in 0.1.6 and 19.8 after it. The three ways then take 6.42, 4.51 and 3.32 Mc and 16.2, 15.2 and 14.1 W.
+- The bitrate of this drawn scene is low, 6.8 Mbps. With the grain of the PC test it is 18.1 Mbps in 0.1.6 and 19.8 in 0.1.7. The three ways then take 6.42, 4.51 and 3.32 Mc and 16.2, 15.2 and 14.1 W.
 
 PC test at Maximum in full colour, HEVC with "Auto":
 
-| | 0.1.6 | After it |
+| | 0.1.6 | 0.1.7 |
 |---|---|---|
 | Highest speed | 588 fps | 567 fps |
 | Processor time per frame | 1.35 ms | 0.63 ms |
