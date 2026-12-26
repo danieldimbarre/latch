@@ -30,7 +30,7 @@ On the disk there is one temporary file, which bypasses the cache of Windows. Wi
 
 ## Saving a clip
 
-1. Latch waits until picture and sound have reached the moment of the key press.
+1. Latch waits until picture and sound have reached the moment of the key press. If something clears the replay meanwhile, for example another encoder, the clip shows what there was before.
 2. The recording pauses for a fraction of a millisecond, while the clip takes references to blocks and index. From then on nothing can change it.
 3. The samples of the clip are listed and the header is written.
 4. The blocks are copied. One thread reads ahead of the one that writes.
