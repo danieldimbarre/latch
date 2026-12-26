@@ -501,6 +501,11 @@ pub struct Frozen {
 }
 
 impl Frozen {
+    /// Decode time of the first picture.
+    pub fn start(&self) -> i64 {
+        self.gops[self.lead].start
+    }
+
     /// Lists the samples. The recording can go on meanwhile.
     pub fn index(self) -> Option<Snapshot> {
         let Self { end, lead, gops, first_block, mut blocks, tail } = self;

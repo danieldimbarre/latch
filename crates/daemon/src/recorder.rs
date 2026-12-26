@@ -17,7 +17,7 @@ use latch_capture::{Duplication, Monitor, Target};
 use latch_core::{
     config::{BufferMode, Config, EncoderPath},
     media::{AudioFormat, Epoch, Packet, TICKS_PER_AUDIO_SAMPLE, TICKS_PER_SECOND, VideoFormat},
-    ring::{BlockStore, Frozen, Limits, Ring, Snapshot, SpillJob},
+    ring::{BlockStore, Frozen, GAP, Limits, Ring, Snapshot, SpillJob},
 };
 use latch_encode::{Backend, Direct, Encoded, Encoder, Settings, Sink};
 use windows::{
@@ -358,20 +358,30 @@ fn hold(
     seconds: Option<u32>,
     end: Option<i64>,
 ) -> (Option<VideoFormat>, Option<Frozen>, i64) {
+    let freeze = || {
+        // Both at once, because another encoder may take over at any time.
+        let video = shared.video.lock().unwrap();
+        let ring = shared.ring.lock().unwrap();
+        let end = end.unwrap_or(i64::MAX).min(ring.last_video_dts());
+        let frozen = ring.freeze(end, seconds.unwrap_or(ring.limits().seconds));
+        (video.format.clone(), frozen, end)
+    };
+    let Some(end) = end else { return freeze() };
     let started = Instant::now();
-    if let Some(end) = end {
-        let complete = || shared.ring.lock().unwrap().last_video_dts() >= end && shared.heard(end);
-        shared.waiting.fetch_add(1, Relaxed);
-        while !complete() && started.elapsed() < Duration::from_millis(700) {
-            std::thread::sleep(Duration::from_millis(15));
-        }
-        shared.waiting.fetch_sub(1, Relaxed);
+    let last = || shared.ring.lock().unwrap().last_video_dts();
+    // After a standstill the next key frame clears the replay, and that can happen
+    // during the wait, which is shorter than a second. Then the clip is what there
+    // was before.
+    let before = (end - last() > GAP - TICKS_PER_SECOND).then(freeze);
+    let complete = || last() >= end && shared.heard(end);
+    shared.waiting.fetch_add(1, Relaxed);
+    while !complete() && started.elapsed() < Duration::from_millis(700) {
+        std::thread::sleep(Duration::from_millis(15));
     }
-    // Both at once, because another encoder may take over at any time.
-    let video = shared.video.lock().unwrap();
-    let ring = shared.ring.lock().unwrap();
-    let end = end.unwrap_or(i64::MAX).min(ring.last_video_dts());
-    (video.format.clone(), ring.freeze(end, seconds.unwrap_or(ring.limits().seconds)), end)
+    shared.waiting.fetch_sub(1, Relaxed);
+    let clip = freeze();
+    let cleared = clip.1.as_ref().is_none_or(|clip| clip.start() > end);
+    before.filter(|_| cleared).unwrap_or(clip)
 }
 
 /// Takes a snapshot of what belongs to the clip. After that the recording can
@@ -1234,6 +1244,36 @@ mod tests {
         let start = Instant::now();
         assert!(hold(&shared, None, Some(end)).1.is_some());
         assert!(start.elapsed() < Duration::from_millis(500));
+    }
+
+    /// The key press comes while a GPU that was reset takes up the recording again.
+    #[test]
+    fn a_clip_has_what_there_was_before_a_standstill() {
+        let frame = TICKS_PER_SECOND / 60;
+        let save = |back: &[i64], end: i64| {
+            let shared = shared(mpsc::channel().0, Limits { seconds: 60, max_bytes: 64 * MB });
+            shared.sound.store(i64::MAX, Relaxed);
+            let push = |shared: &Shared, key, dts| {
+                let data = &[0; 64];
+                shared.push(Packet { track: 0, key, dts, composition_offset: 0, data });
+            };
+            (0..120).for_each(|n| push(&shared, n == 0, n * frame));
+            let (late, back) = (shared.clone(), back.to_vec());
+            let late = spawn("video", move || {
+                std::thread::sleep(Duration::from_millis(40));
+                back.into_iter().for_each(|dts| push(&late, true, dts));
+            });
+            let (_, frozen, at) = hold(&shared, None, Some(end));
+            late.join().unwrap();
+            let clip = frozen.unwrap().index().unwrap();
+            (at, clip.start, clip.samples.last().unwrap().dts, clip.samples.len())
+        };
+        let last = 119 * frame;
+        let later = |tenths: i64| last + tenths * TICKS_PER_SECOND / 10;
+        assert_eq!(save(&[later(52)], later(50)), (last, 0, last, 120));
+        // The encoder only held the pictures of a still screen back.
+        let end = later(49);
+        assert_eq!(save(&[later(25), end], end), (end, 0, end, 122));
     }
 
     /// A busy disk, on which writes are slow unless they are in a hurry.
