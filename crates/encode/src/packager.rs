@@ -33,6 +33,9 @@ pub struct Packager {
     held: Vec<i64>,
     /// When the last key frame that came out is shown.
     last_key: i64,
+    /// When the newest frame that was passed on is shown. Without one only a key
+    /// frame is.
+    newest: Option<i64>,
     started: bool,
     /// Time of the last key frame that was asked for.
     key_at: Option<i64>,
@@ -52,6 +55,7 @@ impl Packager {
             decode_times: VecDeque::new(),
             held: Vec::new(),
             last_key: i64::MIN,
+            newest: None,
             started: false,
             key_at: None,
             format: None,
@@ -114,6 +118,14 @@ impl Packager {
             VideoCodec::Av1 => pts,
             _ => self.decode_times.pop_front().unwrap_or(pts),
         };
+        // Its decode time can be one from before a standstill. Without a key frame
+        // it would then end up in the replay of that time, so it stays out, and so
+        // do all that may need it.
+        let fits = key || self.newest.is_some_and(|newest| pts - newest <= GAP);
+        self.newest = fits.then(|| self.newest.map_or(pts, |newest| newest.max(pts)));
+        if !fits {
+            return;
+        }
         if key && self.format.is_none() {
             let headers = match self.codec {
                 VideoCodec::Av1 => bitstream::av1_sequence_header(unit).unwrap_or(&[]).to_vec(),
@@ -201,6 +213,34 @@ mod tests {
             let right = right.map(|n| (n, shown(n) - late(n) * frame, late(n) * frame));
             assert!(seen.into_iter().eq(right), "{dropped:?}");
         }
+    }
+
+    /// A driver with three B-frames that makes key frames only when it wants to.
+    #[test]
+    fn a_frame_from_behind_a_standstill_waits_for_a_key_frame() {
+        let mut packager = Packager::new(&SETTINGS);
+        let frame = TICKS_PER_SECOND / 60;
+        let shown = |n: i64| n * frame + if n < 32 { 0 } else { 600 * TICKS_PER_SECOND };
+        // Four frames in the order in which they come out. All others are out
+        // before a key frame. Frames 29 to 31 come behind the first one after the
+        // standstill.
+        let group = |n: i64| match n % 64 {
+            0 => [n - 1, n - 2, n - 3, n],
+            _ => [n, n - 2, n - 3, n - 1],
+        };
+        let (mut seen, mut last) = (Vec::new(), i64::MIN);
+        for n in 0..=68 {
+            packager.submit(shown(n));
+            for n in group(n).into_iter().filter(|at| n % 4 == 0 && *at >= 0) {
+                packager.deliver(&[], n % 64 == 0, shown(n), &mut |e| {
+                    assert!(e.dts > last && (0..=5 * frame).contains(&(shown(n) - e.dts)));
+                    last = e.dts;
+                    seen.push(n);
+                });
+            }
+        }
+        let before = (4..=28).step_by(4).flat_map(group);
+        assert!(seen.into_iter().eq([0].into_iter().chain(before).chain([64]).chain(group(68))));
     }
 
     /// A driver without B-frames that drops one frame.
