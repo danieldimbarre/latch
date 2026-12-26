@@ -14,6 +14,8 @@ mod wasapi;
 
 use std::fmt;
 
+use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+
 pub use apps::playing as playing_apps;
 pub use engine::{Engine, Sink};
 pub use output::play;
@@ -42,12 +44,16 @@ impl From<windows::core::Error> for Error {
 
 /// The performance counter in units of 100 ns, as WASAPI reports it.
 pub fn counter() -> i64 {
-    use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
-    let (mut value, mut frequency) = (0, 0);
-    // SAFETY: both calls only write to their argument and cannot fail.
-    unsafe {
-        let _ = QueryPerformanceCounter(&mut value);
-        let _ = QueryPerformanceFrequency(&mut frequency);
-    }
-    (value as i128 * 10_000_000 / frequency.max(1) as i128) as i64
+    let mut value = 0;
+    // SAFETY: only writes to its argument and cannot fail.
+    let _ = unsafe { QueryPerformanceCounter(&mut value) };
+    units(value)
+}
+
+/// A value of the performance counter in units of 100 ns.
+pub fn units(counter: i64) -> i64 {
+    let mut frequency = 0;
+    // SAFETY: only writes to its argument and cannot fail.
+    let _ = unsafe { QueryPerformanceFrequency(&mut frequency) };
+    (counter as i128 * 10_000_000 / frequency.max(1) as i128) as i64
 }

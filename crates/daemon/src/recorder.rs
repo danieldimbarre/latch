@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use latch_audio::{BLOCK, Engine, counter};
+use latch_audio::{BLOCK, Engine, counter, units};
 use latch_capture::{Duplication, Monitor, Target};
 use latch_core::{
     config::{BufferMode, Config, EncoderPath},
@@ -546,11 +546,21 @@ impl Ticker {
         due
     }
 
+    /// The frame that is due at a value of `counter`.
+    fn at(&self, counter: i64) -> i64 {
+        (self.epoch.ticks(counter) - self.offset) * self.fps / TICKS_PER_SECOND
+    }
+
     /// The frame that is due right now, after waiting for something else.
     fn catch_up(&mut self) -> i64 {
-        let now = (self.epoch.ticks(counter()) - self.offset) * self.fps / TICKS_PER_SECOND;
-        self.next = self.next.max(now);
+        self.next = self.next.max(self.at(counter()));
         self.ticks(self.next)
+    }
+
+    /// The frame in which something came that was found right now, after a wait
+    /// since `due`.
+    fn came(&self, counter: i64, due: i64) -> i64 {
+        self.ticks(self.at(counter)).clamp(due, self.ticks(self.next))
     }
 }
 
@@ -863,10 +873,12 @@ impl<'a> VideoThread<'a> {
             // taken then, so that it can catch up.
             if let (Some(source), Some(surface)) = (&mut capture, encoder.free_surface()) {
                 let picture = source.next(patience, self.frame());
+                let due = now;
                 now = self.ticker.catch_up();
                 let taken = match picture {
                     Ok(Some(picture)) => {
                         let gap = seen.replace(now).map_or(i64::MAX, |at| now - at);
+                        now = self.ticker.came(units(picture.time), due);
                         self.count(gap, picture.count);
                         let direct = self.direct.next(gap) && may_skip && encoder.reads_desktop();
                         if let Some(desktop) = picture.plain().filter(|_| direct) {
@@ -1066,6 +1078,22 @@ mod tests {
         assert!(status.encoder.starts_with("Intel driver"), "{}", status.encoder);
         assert_eq!((status.error, status.full_colour), (None, Some(true)));
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// While the mouse moves, pictures are found a little after they came.
+    #[test]
+    fn a_picture_gets_the_frame_in_which_it_came() {
+        let frame = TICKS_PER_SECOND / 60;
+        let mut ticker = Ticker::new(Epoch(0), 60);
+        // The thread waited since frame 100. Now it is frame 103.
+        ticker.next = 103;
+        let came = |ticker: &Ticker, ms: i64| ticker.came(ms * 10_000, 100 * frame) / frame;
+        assert_eq!([1699, 1701, 1716, 1717].map(|ms| came(&ticker, ms)), [101, 102, 102, 103]);
+        // Not before the last picture, and not in the future.
+        assert_eq!([0, 1600, 1800].map(|ms| came(&ticker, ms)), [100, 100, 103]);
+        // Frames that begin eight milliseconds later.
+        ticker.offset = frame / 2;
+        assert_eq!([1708, 1709].map(|ms| came(&ticker, ms)), [101, 102]);
     }
 
     /// Judges one window at a moment and returns the next moment, if any.

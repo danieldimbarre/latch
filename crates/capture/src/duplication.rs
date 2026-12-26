@@ -48,6 +48,9 @@ pub struct Picture<'a> {
     /// How many appeared on the screen since the last one. Zero if only the
     /// cursor changed.
     pub count: u32,
+    /// When it came, as a value of the performance counter. It may have been found
+    /// a little later.
+    pub time: i64,
     _held: Held,
 }
 
@@ -147,16 +150,23 @@ impl Duplication {
     /// times per `frame` of the recording and not at once.
     pub fn next(&mut self, wait: Duration, frame: Duration) -> Result<Option<Picture<'_>>, Error> {
         let found = keep_looking(wait, frame / 4, |rest| self.look(rest))?;
-        Ok(found.map(|(desktop, count, held)| Picture {
+        Ok(found.map(|(desktop, info, held)| Picture {
             source: self,
             desktop,
-            count,
+            count: info.AccumulatedFrames,
+            time: match info.LastPresentTime {
+                0 => info.LastMouseUpdateTime,
+                time => time,
+            },
             _held: held,
         }))
     }
 
     /// What Windows reports next, or nothing if that does not change the picture.
-    fn look(&mut self, wait: Duration) -> Result<Option<(ID3D11Texture2D, u32, Held)>, Error> {
+    fn look(
+        &mut self,
+        wait: Duration,
+    ) -> Result<Option<(ID3D11Texture2D, DXGI_OUTDUPL_FRAME_INFO, Held)>, Error> {
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource: Option<IDXGIResource> = None;
         let wait = wait.as_millis() as u32;
@@ -193,7 +203,7 @@ impl Duplication {
             return Ok(None);
         }
         self.started = true;
-        Ok(Some((desktop, info.AccumulatedFrames, held)))
+        Ok(Some((desktop, info, held)))
     }
 
     /// Whether this is the kind of texture that was asked for. Some drivers
